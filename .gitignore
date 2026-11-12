@@ -48,7 +48,31 @@ Module.symvers
 Mkfile.old
 dkms.conf
 build
-./idea
+.idea
 .vscode/.cortex-debug.peripherals.state.json
 .vscode/.cortex-debug.registers.state.json
 *.jdebug*
+# ===== 2026-11 协作规范补充 =====
+
+# 本地工具配置（跟着每台电脑走，不该进仓库）
+.agents/
+.workbuddy/
+.cache/
+compile_commands.json
+
+# 文档大素材：三个演示 gif 曾占 38MB，现改为本地存放
+.Doc/**/.assets/
+*.gif
+*.mp4
+*.mov
+
+# 调试/烧录日志
+*.log
+JLinkLog.txt
+
+# 编辑器运行时状态（配置文件本身要共享，只挡临时状态）
+.vscode/ipch/
+
+# 系统垃圾
+Thumbs.db
+desktop.ini
