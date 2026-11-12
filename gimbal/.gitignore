@@ -1,0 +1,53 @@
+# ==========================================================
+# 云台工程 rm27-swervedrive-gimbal
+# ==========================================================
+
+# ---------- 构建产物 ----------
+/build
+/Debug
+/Release
+*.o
+*.d
+*.su
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.crf
+*.dep
+*.lnp
+
+# ---------- 文档素材（大文件，本地保留，不进仓库）----------
+/.assets/
+*.gif
+*.mp4
+
+# ---------- CMSIS DSP 库：只带 Cortex-M7 双精度浮点版 ----------
+# 本工程 CPU=cortex-m7 FPU=fpv5-d16，Makefile 只链接 libarm_cortexM7lfdp_math
+# 其余架构（M0/M3/M4/M33）和 ARM/IAR 工具链版本共约 168M，全部不需要
+/Drivers/CMSIS/DSP/Lib/ARM/
+/Drivers/CMSIS/DSP/Lib/IAR/
+/Drivers/CMSIS/DSP/Lib/GCC/*
+!/Drivers/CMSIS/DSP/Lib/GCC/libarm_cortexM7lfdp_math.a
+/Drivers/CMSIS/DSP/Examples/
+/Drivers/CMSIS/DSP/DSP_Lib_TestSuite/
+/Drivers/CMSIS/DSP/PythonWrapper/
+
+# ---------- 调试器 / IDE ----------
+*.jdebug.user
+JLinkLog.txt
+*.log
+.vscode/ipch/
+.idea/
+
+# ---------- 本地工具配置 ----------
+.agents/
+.workbuddy/
+.cache/
+compile_commands.json
+
+# ---------- 系统垃圾 ----------
+Thumbs.db
+desktop.ini
+.DS_Store

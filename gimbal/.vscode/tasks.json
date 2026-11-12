@@ -1,0 +1,36 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "编译 (build)",
+            "type": "shell",
+            "command": "powershell -ExecutionPolicy Bypass -File .\\build.ps1",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": {
+                "owner": "gcc",
+                "fileLocation": ["relative", "${workspaceFolder}"],
+                "pattern": {
+                    "regexp": "^(.*?):(\\d+):(\\d+):\\s+(error|warning|fatal error):\\s+(.*)$",
+                    "file": 1, "line": 2, "column": 3,
+                    "severity": 4, "message": 5
+                }
+            },
+            "presentation": { "clear": true, "panel": "shared" }
+        },
+        {
+            "label": "清理重编 (rebuild)",
+            "type": "shell",
+            "command": "powershell -ExecutionPolicy Bypass -File .\\build.ps1 -Clean",
+            "problemMatcher": {
+                "owner": "gcc",
+                "fileLocation": ["relative", "${workspaceFolder}"],
+                "pattern": {
+                    "regexp": "^(.*?):(\\d+):(\\d+):\\s+(error|warning|fatal error):\\s+(.*)$",
+                    "file": 1, "line": 2, "column": 3,
+                    "severity": 4, "message": 5
+                }
+            },
+            "presentation": { "clear": true, "panel": "shared" }
+        }
+    ]
+}
