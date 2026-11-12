@@ -197,9 +197,9 @@ static void RemoteControlSet()
     // 云台软件限位
     //LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX);
 
-    // 底盘参数,目前没有加入小陀螺(调试似乎暂时没有必要),系数需要调整
-    chassis_cmd_send.vx = 10.0f * (float)rc_data[TEMP].rc.rocker_r_; // _水平方向
-    chassis_cmd_send.vy = 10.0f * (float)rc_data[TEMP].rc.rocker_r1; // 1数值方向
+    // 底盘参数,单位m/s(满杆=MAX_CHASSIS_V_MPS),目前没有加入小陀螺(调试似乎暂时没有必要)
+    chassis_cmd_send.vx = MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r_ / 660.0f; // _水平方向
+    chassis_cmd_send.vy = MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 1数值方向
 
     // 发射参数
     // if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],弹舱打开
@@ -227,8 +227,10 @@ static void RemoteControlSet()
  */
 static void MouseKeySet()
 {
-    chassis_cmd_send.vx = rc_data[TEMP].key[KEY_PRESS].w * 300 - rc_data[TEMP].key[KEY_PRESS].s * 300; // 系数待测
-    chassis_cmd_send.vy = rc_data[TEMP].key[KEY_PRESS].s * 300 - rc_data[TEMP].key[KEY_PRESS].d * 300;
+    // 底盘参数,单位m/s,数字键按下即满速(可再乘系数降速)
+    // 注意:vy当前映射的是s/d键,疑似应为a/d(横移),移植舵轮解算前需修正通道
+    chassis_cmd_send.vx = MAX_CHASSIS_V_MPS * (float)(rc_data[TEMP].key[KEY_PRESS].w - rc_data[TEMP].key[KEY_PRESS].s);
+    chassis_cmd_send.vy = MAX_CHASSIS_V_MPS * (float)(rc_data[TEMP].key[KEY_PRESS].s - rc_data[TEMP].key[KEY_PRESS].d);
 
     gimbal_cmd_send.yaw += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
     gimbal_cmd_send.pitch += (float)rc_data[TEMP].mouse.y / 660 * 10;
@@ -321,6 +323,7 @@ static void EmergencyHandler()
         robot_state = ROBOT_STOP;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+        chassis_cmd_send.estop = 1; // 额外让舵向也断电(不影响原有摇杆逻辑)
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
@@ -330,6 +333,7 @@ static void EmergencyHandler()
     if (switch_is_up(rc_data[TEMP].rc.switch_right))
     {
         robot_state = ROBOT_READY;
+        chassis_cmd_send.estop = 0;
         shoot_cmd_send.shoot_mode = SHOOT_ON;
         LOGINFO("[CMD] reinstate, robot ready");
     }

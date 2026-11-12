@@ -27,5 +27,5 @@
     },
     "search.useIgnoreFiles": true,
     "C_Cpp.intelliSenseEngine": "default",
-    "emberprobe.sampleFrequencyHz": 30
+    "emberprobe.sampleFrequencyHz": 200
 }

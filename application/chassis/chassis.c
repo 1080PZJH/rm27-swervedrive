@@ -20,6 +20,8 @@
 
 #include "general_def.h"
 #include "bsp_dwt.h"
+#include "bsp_log.h"
+#include "ma600_task.h"
 #include "referee_UI.h"
 #include "arm_math.h"
 
@@ -27,6 +29,10 @@
 #define HALF_WHEEL_BASE (WHEEL_BASE / 2.0f)     // 半轴距
 #define HALF_TRACK_WIDTH (TRACK_WIDTH / 2.0f)   // 半轮距
 #define PERIMETER_WHEEL (RADIUS_WHEEL * 2 * PI) // 轮子周长
+
+/* 步骤0:单位统一,轮线速度(m/s)→电机转子角速度(rad/s),与速度环反馈speed_aps同量纲 */
+#define WHEEL_RADIUS_M (RADIUS_WHEEL / 1000.0f)
+#define WHEEL_V2ROTOR_W(v) ((v) / WHEEL_RADIUS_M * REDUCTION_RATIO_WHEEL)
 
 /* 底盘应用包含的模块和信息存储,底盘是单例模式,因此不需要为底盘建立单独的结构体 */
 #ifdef CHASSIS_BOARD // 如果是底盘板,使用板载IMU获取底盘转动角速度
@@ -50,12 +56,71 @@ static SuperCapInstance *cap;                                       // 超级电
 static DJIMotorInstance *motor_lf, *motor_rf, *motor_lb, *motor_rb; // left right forward back
 static DJIMotorInstance *steer_motor_lf, *steer_motor_rf, *steer_motor_lb, *steer_motor_rb; // left right forward back
 
+/* ---------------------- 舵向上电回正 ---------------------- */
+#define STEER_CENTER_TIMEOUT_MS 3000u // 回正超时,超时后锁死当前位置
+#define STEER_CENTER_EPS 3.0f        // 回正到位阈值(deg,约3°)
+// 数组下标统一为 [lf, rf, lb, rb]
+static DJIMotorInstance *steer_motor[4];
+// MA600实例号(CS1~CS4对应idx 0~3)与舵向电机的对应关系,按实际接线修改!
+static const uint8_t steer_ma600_idx[4] = {0, 1, 2, 3};
+// 回正目标角(deg,0~360): 把轮子摆正后,将MA600GetAngleDeg(idx)的读数填到这里
+static float steer_center_deg[4] = {0.f, 0.f, 0.f, 0.f};
+static float steer_angle_cont[4];     // 连续化(消除0/360回绕)的舵向角(deg),作为DJI角度环OTHER_FEED
+static float steer_angle_prev[4];     // 上一拍单圈角(deg),用于unwrap
+static uint8_t steer_unwrap_started;  // 首拍同步标志
+static uint8_t chassis_centering = 0; // 上电归位开关:舵轮运动学启用后不再必须归位(任意初始角度都会走最短路径),置1可重新启用,架调期推荐开着当接线自检
+
+/* ---------------- 调参用扁平变量(非static,EmberProbe可直接watch) ----------------
+ * 下标统一为 [0=lf, 1=rf, 2=lb, 3=rb],每周期由SteerDebugUpdate()从电机实例同步
+ */
+float dbg_steer_ang_ref[4];  // 角度环目标(deg)
+float dbg_steer_ang_meas[4]; // 角度环反馈(deg, MA600连续角)
+float dbg_steer_ang_err[4];  // 角度环误差(deg)
+float dbg_steer_ang_out[4];  // 角度环输出=速度环目标(deg/s)
+float dbg_steer_spd_meas[4]; // 速度环反馈(deg/s)
+float dbg_steer_spd_out[4];  // 速度环输出=电流指令(满量程16384)
+float dbg_steer_cur_fb[4];   // 实际电流反馈
+float dbg_steer_ma600[4];    // MA600原始单圈角(deg,0~360),标定steer_center_deg用
+float dbg_steer_centering;   // 回正状态 1=进行中 0=已结束
+
+
+/* 角度环输出方向:正电流使MA600角度增大填1,减小填-1(极性反了会导致误差越推越大、输出顶满、电机飞转)
+ * 下标 [0=lf, 1=rf, 2=lb, 3=rb],可在线修改
+ */
+float dbg_steer_ang_dir[4] = {-1.f, 1.f, 1.f, 1.f};
+
+/* 在线整定参数(SteerDebugUpdate每周期写回PID实例),初值与ChassisInit中的舵向PID配置一致 */
+float dbg_steer_ang_Kp = 35.0f, dbg_steer_ang_Ki = 5.0f, dbg_steer_ang_Kd = 0.0f;
+float dbg_steer_ang_MaxOut = 3000.0f, dbg_steer_ang_IntegralLimit = 500.0f;
+float dbg_steer_spd_Kp = 6.0f, dbg_steer_spd_Ki = 0.0f, dbg_steer_spd_Kd = 0.0f;
+float dbg_steer_spd_MaxOut = 15000.0f, dbg_steer_spd_IntegralLimit = 3000.0f;
+float dbg_steer_spd_Output_LPF_RC = 0.3f;
+
+/* ================= 舵轮运动学(移植自Rudder-Swerve-Control,步骤1/2) ================= */
+#define STEER_KIN_DIR 1.0f        // MA600连续角增大的方向与底盘逆时针(wz正向)一致填1,相反填-1,架空验证!
+#define STEER_LOW_SPEED_EPS 0.05f // 合成速度低于此值(m/s)保持舵角不动,防atan2在零速处抖动
+#define STEER_DEADZONE_DEG 3.0f   // 舵角误差小于此值时不再压轮速(cos³置1),防四轮转速微小不一致
+
+/* 舵轮模块中心坐标:右手系x前y左(wz逆时针为正),单位m,下标[0=lf,1=rf,2=lb,3=rb] */
+#define HALF_WHEEL_BASE_M (HALF_WHEEL_BASE / 1000.0f)
+#define HALF_TRACK_WIDTH_M (HALF_TRACK_WIDTH / 1000.0f)
+static const float wheel_pos_x[4] = {HALF_WHEEL_BASE_M, HALF_WHEEL_BASE_M, -HALF_WHEEL_BASE_M, -HALF_WHEEL_BASE_M};
+static const float wheel_pos_y[4] = {HALF_TRACK_WIDTH_M, -HALF_TRACK_WIDTH_M, HALF_TRACK_WIDTH_M, -HALF_TRACK_WIDTH_M};
+
+/* 驱动轮电机安装方向:输出正转使轮子向前滚填1,向后填-1;初值沿用旧全向解算的vx正负号,架空逐轮验证后修正 */
+static const float wheel_dir_sign[4] = {-1.f, -1.f, 1.f, 1.f};
+
+static float swerve_angle[4];      // 各舵相对正前方的目标角(deg,逆时针为正),速度趋零时保持不变
+static float steer_target_cont[4]; // 舵向目标(MA600连续角坐标,deg),供EmberProbe观察
+static float steer_dir[4] = {1.f, 1.f, 1.f, 1.f};  // 最优角翻转标志:1正常,-1表示舵走了等效角+180°,轮速取反
+static float steer_cosk[4] = {1.f, 1.f, 1.f, 1.f}; // cos³(舵角误差)轮速补偿系数
+
 /* 用于自旋变速策略的时间变量 */
 // static float t;
 
 /* 私有函数计算的中介变量,设为静态避免参数传递的开销 */
 static float chassis_vx, chassis_vy;                      // 将云台系的速度投影到底盘
-static float vt_lf, vt_rf, vt_lb, vt_rb;                  // 底盘速度解算后的临时输出,待进行限幅
+static float vt_lf, vt_rf, vt_lb, vt_rb; // 舵轮解算后的各轮线速度(m/s),LimitChassisOutput中换算为转子rad/s
 
 void ChassisInit()
 {
@@ -82,24 +147,32 @@ void ChassisInit()
         .motor_type = M3508,
     };
 
-     Motor_Init_Config_s chassis_steer_motor_config = {
-        .can_init_config.can_handle = &hcan2,
+    Motor_Init_Config_s chassis_steer_motor_config = {
+        .can_init_config.can_handle = &hcan1,
         .controller_param_init_config = {
-            .speed_PID = {
-                .Kp = 4.5, // 4.5
-                .Ki = 0,   // 0
-                .Kd = 0,   // 0
-                .IntegralLimit = 3000,
+            .angle_PID = { // 舵向角度环(串级外环),参数见文件顶部 dbg_steer_ang_*,可在线整定
+                .Kp = 35.0f,
+                .Ki = 5.f,
+                .Kd = 0.f,
+                .IntegralLimit = 500.f,
+                .MaxOut = 3000.f,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit,
+            },
+            .speed_PID = { // 舵向速度环(内环,反馈单位deg/s),参数见 dbg_steer_spd_*
+                .Kp = 6.0f,
+                .Ki = 0.f,
+                .Kd = 0.f,
+                .IntegralLimit = 3000.f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .MaxOut = 15000,
-                .Output_LPF_RC = 0.3,
+                .MaxOut = 15000.f,
+                .Output_LPF_RC = 0.3f,
             },
         },
         .controller_setting_init_config = {
-            .angle_feedback_source = MOTOR_FEED,
+            .angle_feedback_source = OTHER_FEED, // MA600绝对角度,连续化后按轮填入other_angle_feedback_ptr
             .speed_feedback_source = MOTOR_FEED,
-            .outer_loop_type = SPEED_LOOP, // 设置为开环，电机设定值由下面的功率控制设定，不走普通的pid
-            .close_loop_type = SPEED_LOOP,
+            .outer_loop_type = ANGLE_LOOP,
+            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
         },
         .motor_type = M3508,
     };
@@ -108,7 +181,8 @@ void ChassisInit()
     //使用功率控制的电机需要使用PowerControlInit()函数初始化,因为电机的控制方式不同
     chassis_motor_config.can_init_config.tx_id = 1;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
-    chassis_steer_motor_config.can_init_config.tx_id = 5;
+    chassis_steer_motor_config.can_init_config.tx_id = 1;
+    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[0]; // lf舵向角反馈(MA600连续化)
     chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     //motor_lf = PowerControlInit(&chassis_motor_config);
     motor_lf = DJIMotorInit(&chassis_motor_config);
@@ -116,7 +190,8 @@ void ChassisInit()
 
     chassis_motor_config.can_init_config.tx_id = 2;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
-    chassis_steer_motor_config.can_init_config.tx_id = 6;
+    chassis_steer_motor_config.can_init_config.tx_id = 2;
+    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[1]; // rf
     chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     //motor_rf = PowerControlInit(&chassis_motor_config);
     motor_rf = DJIMotorInit(&chassis_motor_config);
@@ -125,19 +200,26 @@ void ChassisInit()
 
     chassis_motor_config.can_init_config.tx_id = 3;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
-    chassis_steer_motor_config.can_init_config.tx_id = 7;
-    chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;  
-    //motor_rb = PowerControlInit(&chassis_motor_config);
-    motor_rb = DJIMotorInit(&chassis_motor_config);
-    steer_motor_rb = DJIMotorInit(&chassis_steer_motor_config);
+    chassis_steer_motor_config.can_init_config.tx_id = 3;
+    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[2]; // lb(tx4),下标对应[lf,rf,lb,rb]中的lb
+    chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
+    //motor_lb = PowerControlInit(&chassis_motor_config);
+    motor_lb = DJIMotorInit(&chassis_motor_config);
+    steer_motor_lb = DJIMotorInit(&chassis_steer_motor_config);
     
     chassis_motor_config.can_init_config.tx_id = 4;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
-    chassis_steer_motor_config.can_init_config.tx_id = 8;
-    chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;  
-    //motor_lb = PowerControlInit(&chassis_motor_config);
-    motor_lb = DJIMotorInit(&chassis_motor_config); 
-    steer_motor_lb = DJIMotorInit(&chassis_steer_motor_config); 
+    chassis_steer_motor_config.can_init_config.tx_id = 4;
+    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[3]; // rb(tx3),下标对应[lf,rf,lb,rb]中的rb
+    chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
+    //motor_rb = PowerControlInit(&chassis_motor_config);
+    motor_rb = DJIMotorInit(&chassis_motor_config);
+    steer_motor_rb = DJIMotorInit(&chassis_steer_motor_config);
+
+    steer_motor[0] = steer_motor_lf;
+    steer_motor[1] = steer_motor_rf;
+    steer_motor[2] = steer_motor_lb;
+    steer_motor[3] = steer_motor_rb;
 
 
     referee_data = UITaskInit(&huart6, &ui_data); // 裁判系统初始化,会同时初始化UI
@@ -182,25 +264,84 @@ void ChassisInit()
 #endif // ONE_BOARD
 }
 
-#define LF_CENTER ((HALF_TRACK_WIDTH + CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE - CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
-#define RF_CENTER ((HALF_TRACK_WIDTH - CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE - CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
-#define LB_CENTER ((HALF_TRACK_WIDTH + CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE + CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
-#define RB_CENTER ((HALF_TRACK_WIDTH - CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE + CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
 /**
- * @brief 计算每个轮毂电机的输出,正运动学解算
- *        用宏进行预替换减小开销,运动解算具体过程参考教程
+ * @brief 舵轮运动学解算(替换原全向轮MecanumCalculate)
+ *        每轮:合成平移+旋转线速度 → 轮速(模长,m/s)与舵向角(atan2);
+ *        就近原则(误差wrap到±180°) + 最优角(误差>90°改走等效角,轮速取反) + cos³舵角误差压速
+ *        移植参考: Rudder-Swerve-Control 的 chassic_rudder_preliminary_A_S_solution
+ *                  与 Rudder_motor_relative_angle_control
+ * @note  输出vt_*为轮线速度m/s,由LimitChassisOutput统一换算成转子rad/s;
+ *        舵向目标在MA600连续角坐标系下给出,与舵向角度环反馈同坐标,天然免过圈处理
  */
-static void MecanumCalculate()
-{   //麦轮
-    // vt_lf = -chassis_vx - chassis_vy - chassis_cmd_recv.wz * LF_CENTER;
-    // vt_rf = -chassis_vx + chassis_vy - chassis_cmd_recv.wz * RF_CENTER;
-    // vt_lb = chassis_vx - chassis_vy - chassis_cmd_recv.wz * LB_CENTER;
-    // vt_rb = chassis_vx + chassis_vy - chassis_cmd_recv.wz * RB_CENTER;
-    //全向轮
-    vt_lf = -chassis_vy - chassis_vx - chassis_cmd_recv.wz * LF_CENTER;
-    vt_rf =  chassis_vy - chassis_vx - chassis_cmd_recv.wz * RF_CENTER;
-    vt_lb = -chassis_vy + chassis_vx - chassis_cmd_recv.wz * LB_CENTER;
-    vt_rb =  chassis_vy + chassis_vx - chassis_cmd_recv.wz * RB_CENTER;
+static void SwerveCalculate()
+{
+    float vx = chassis_vx, vy = chassis_vy, wz = chassis_cmd_recv.wz;
+    float vt[4];
+    // 静止判据:输入全部趋零时锁舵(舵目标=当前角,轮速清零),防抖防耗功率
+    uint8_t hold = (fabsf(vx) < STEER_LOW_SPEED_EPS && fabsf(vy) < STEER_LOW_SPEED_EPS &&
+                    fabsf(wz) < STEER_LOW_SPEED_EPS);
+
+    for (uint8_t i = 0; i < 4; i++) {
+        if (chassis_centering) { // 回正期间舵向由SteerCenterUpdate接管,轮速保持0
+            vt[i] = 0.f;
+            continue;
+        }
+
+        if (hold) {
+            steer_target_cont[i] = steer_angle_cont[i];
+            steer_dir[i] = 1.f;
+            steer_cosk[i] = 1.f;
+            DJIMotorSetRef(steer_motor[i], steer_target_cont[i]);
+            vt[i] = 0.f;
+            continue;
+        }
+
+        // 1) 该轮处合成速度 = 平移 + wz×位置矢量的切向速度(右手系x前y左: v=(-wz*y, +wz*x))
+        float vxi = vx - wz * wheel_pos_y[i];
+        float vyi = vy + wz * wheel_pos_x[i];
+        float speed = sqrtf(vxi * vxi + vyi * vyi);
+
+        if (speed < STEER_LOW_SPEED_EPS) {
+            // 合成速度趋零(旋转中心在本轮附近),保持上一舵角,本轮停转
+            vt[i] = 0.f;
+        } else {
+            swerve_angle[i] = atan2f(vyi, vxi) * RAD_2_DEGREE; // 相对正前方,逆时针为正
+
+            // 2) 目标舵角换算到MA600连续角坐标(steer_center_deg为舵指向正前方时的MA600读数)
+            float target = steer_center_deg[i] + STEER_KIN_DIR * swerve_angle[i];
+            float err = target - steer_angle_cont[i];
+            while (err > 180.f)
+                err -= 360.f;
+            while (err < -180.f)
+                err += 360.f;
+
+            // 3) 最优角:误差>90°改走等效角(target±180°),轮速取反,舵永远只转劣弧
+            if (fabsf(err) > 90.f) {
+                err -= (err > 0.f) ? 180.f : -180.f;
+                steer_dir[i] = -1.f;
+            } else {
+                steer_dir[i] = 1.f;
+            }
+
+            // 4) cos³补偿:舵未对准时按cos³(误差)压轮速,转向完成后恢复满速
+            float e = fabsf(err);
+            if (e > 90.f)
+                e = 90.f;
+            float cosv = arm_cos_f32(e * DEGREE_2_RAD);
+            steer_cosk[i] = (fabsf(err) < STEER_DEADZONE_DEG) ? 1.f : cosv * cosv * cosv;
+
+            // 5) 更新舵向角度环参考(连续角坐标+误差,走最短路径,与回正逻辑同款写法)
+            steer_target_cont[i] = steer_angle_cont[i] + err;
+            DJIMotorSetRef(steer_motor[i], steer_target_cont[i]);
+
+            vt[i] = speed * steer_dir[i] * steer_cosk[i];
+        }
+        vt[i] *= wheel_dir_sign[i]; // 电机安装方向修正
+    }
+    vt_lf = vt[0];
+    vt_rf = vt[1];
+    vt_lb = vt[2];
+    vt_rb = vt[3];
 }
 
 /**
@@ -213,11 +354,11 @@ static void LimitChassisOutput()
     // referee_data->PowerHeatData.chassis_power;
     // referee_data->PowerHeatData.chassis_power_buffer;
 
-    // 完成功率限制后进行电机参考输入设定
-    DJIMotorSetRef(motor_lf, vt_lf);
-    DJIMotorSetRef(motor_rf, vt_rf);
-    DJIMotorSetRef(motor_lb, vt_lb);
-    DJIMotorSetRef(motor_rb, vt_rb);
+    // 轮速vt_*为m/s,换算成转子角速度rad/s后再设定闭环参考(与speed_aps同量纲)
+    DJIMotorSetRef(motor_lf, WHEEL_V2ROTOR_W(vt_lf));
+    DJIMotorSetRef(motor_rf, WHEEL_V2ROTOR_W(vt_rf));
+    DJIMotorSetRef(motor_lb, WHEEL_V2ROTOR_W(vt_lb));
+    DJIMotorSetRef(motor_rb, WHEEL_V2ROTOR_W(vt_rb));
 }
 
 /**
@@ -232,10 +373,113 @@ static void EstimateSpeed()
     //  ...
 }
 
+/**
+ * @brief 舵向角连续化(unwrap) + 上电回正
+ *        MA600单圈角在0/2π处回绕,直接做角度环反馈会在跳变处失控,
+ *        故每个控制周期把单圈角差wrap到(-π,π]后累加成连续角;
+ *        回正目标取离当前连续角最近的等效角,天然走最短路径
+ * @note  每2ms在ChassisTask开头调用一次,必须先于MA600Task的更新节拍也无妨(读取的是最近一次采样)
+ */
+static void SteerCenterUpdate()
+{
+    // 1) 单圈角 -> 连续角
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        float a = MA600GetAngleDeg(steer_ma600_idx[i]);
+        if (!steer_unwrap_started)
+        { // 首拍直接同步,避免把初始0°当成跳变
+            steer_angle_cont[i] = a;
+            steer_angle_prev[i] = a;
+            if (i == 3)
+                steer_unwrap_started = 1;
+            continue;
+        }
+        float d = a - steer_angle_prev[i];
+        if (d > 180.f)
+            d -= 360.f;
+        if (d < -180.f)
+            d += 360.f;
+        steer_angle_cont[i] += d;
+        steer_angle_prev[i] = a;
+    }
+
+    if (!chassis_centering)
+        return;
+
+    // 2) 回正:目标取最短路径,轮毂速度参考置0
+    static uint32_t start_ms = 0;
+    if (start_ms == 0)
+    {
+        start_ms = DWT_GetTimeline_ms();
+        LOGINFO("[chassis] steer centering start, now(deg): lf=[%d] rf=[%d] lb=[%d] rb=[%d]",
+                (int)steer_angle_cont[0], (int)steer_angle_cont[1],
+                (int)steer_angle_cont[2], (int)steer_angle_cont[3]);
+    }
+
+    uint8_t all_ok = 1;
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        float err = steer_center_deg[i] - steer_angle_cont[i];
+        while (err > 180.f)
+            err -= 360.f;
+        while (err < -180.f)
+            err += 360.f;
+        DJIMotorSetRef(steer_motor[i], steer_angle_cont[i] + err);
+        if (err > STEER_CENTER_EPS || err < -STEER_CENTER_EPS)
+            all_ok = 0;
+    }
+
+    // 3) 全部到位 或 超时(超时就锁死当前位置,防止编码器异常时疯转)
+    if (all_ok || DWT_GetTimeline_ms() - start_ms > STEER_CENTER_TIMEOUT_MS)
+    {
+        if (!all_ok)
+            for (uint8_t i = 0; i < 4; ++i)
+                DJIMotorSetRef(steer_motor[i], steer_angle_cont[i]);
+        chassis_centering = 0;
+        LOGINFO("[chassis] steer centering %s", all_ok ? "done" : "timeout, hold position");
+    }
+}
+
+/**
+ * @brief 把舵向电机调参所需的中间量拍平成全局变量,便于EmberProbe直接watch
+ * @note  在下个控制周期读到的值最多有5ms延迟(ChassisTask周期),调参足够用
+ */
+static void SteerDebugUpdate()
+{
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        dbg_steer_ma600[i] = MA600GetAngleDeg(steer_ma600_idx[i]);
+        if (steer_motor[i] == NULL)
+            continue;
+        PIDInstance *ang = &steer_motor[i]->motor_controller.angle_PID;
+        PIDInstance *spd = &steer_motor[i]->motor_controller.speed_PID;
+        // 在线整定:把dbg参数写回PID实例,EmberProbe改完下个周期(-5ms)生效
+        // 角度环的Kp/Ki/Kd乘方向系数,把输出整体取反以适配电机与磁编的极性
+        ang->Kp = dbg_steer_ang_dir[i] * dbg_steer_ang_Kp;
+        ang->Ki = dbg_steer_ang_dir[i] * dbg_steer_ang_Ki;
+        ang->Kd = dbg_steer_ang_dir[i] * dbg_steer_ang_Kd;
+        ang->MaxOut = dbg_steer_ang_MaxOut;
+        ang->IntegralLimit = dbg_steer_ang_IntegralLimit;
+        spd->Kp = dbg_steer_spd_Kp;
+        spd->Ki = dbg_steer_spd_Ki;
+        spd->Kd = dbg_steer_spd_Kd;
+        spd->MaxOut = dbg_steer_spd_MaxOut;
+        spd->IntegralLimit = dbg_steer_spd_IntegralLimit;
+        spd->Output_LPF_RC = dbg_steer_spd_Output_LPF_RC;
+        dbg_steer_ang_ref[i] = ang->Ref;
+        dbg_steer_ang_meas[i] = ang->Measure;
+        dbg_steer_ang_err[i] = ang->Err;
+        dbg_steer_ang_out[i] = ang->Output;
+        dbg_steer_spd_meas[i] = spd->Measure;
+        dbg_steer_spd_out[i] = spd->Output;
+        dbg_steer_cur_fb[i] = (float)steer_motor[i]->measure.real_current;
+    }
+    dbg_steer_centering = (float)chassis_centering;
+}
+
 /* 机器人底盘控制核心任务 */
 void ChassisTask()
 {
-    // 后续增加没收到消息的处理(双板的情况)
     // 获取新的控制信息
 #ifdef ONE_BOARD
     SubGetMessage(chassis_sub, &chassis_cmd_recv);
@@ -244,13 +488,40 @@ void ChassisTask()
     chassis_cmd_recv = *(Chassis_Ctrl_Cmd_s *)CANCommGet(chasiss_can_comm);
 #endif // CHASSIS_BOARD
 
+    // 舵向角连续化+上电回正
+    SteerCenterUpdate();
+    SteerDebugUpdate(); // 同步调参用扁平变量
+    if (chassis_centering)
+    { // 回正期间忽略遥控指令,轮毂保持不动,舵向由回正逻辑控制
+        chassis_cmd_recv.vx = 0;
+        chassis_cmd_recv.vy = 0;
+        chassis_cmd_recv.wz = 0;
+        chassis_cmd_recv.chassis_mode = CHASSIS_NO_FOLLOW;
+    }
+
     SetPowerLimit(referee_data->GameRobotState.chassis_power_limit);//设置功率限制
-    if (chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE)
-    { // 如果出现重要模块离线或遥控器设置为急停,让电机停止
+    // 遥控器急停:轮毂+舵向全部断电,优先级最高
+    if (chassis_cmd_recv.estop)
+    {
         DJIMotorStop(motor_lf);
         DJIMotorStop(motor_rf);
         DJIMotorStop(motor_lb);
         DJIMotorStop(motor_rb);
+        DJIMotorStop(steer_motor[0]);
+        DJIMotorStop(steer_motor[1]);
+        DJIMotorStop(steer_motor[2]);
+        DJIMotorStop(steer_motor[3]);
+    }
+    else if (chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE)
+    { // 遥控器离线/指令为0时轮毂停止,但舵向保持:上电回正及调参不应依赖遥控器
+        DJIMotorStop(motor_lf);
+        DJIMotorStop(motor_rf);
+        DJIMotorStop(motor_lb);
+        DJIMotorStop(motor_rb);
+        DJIMotorEnable(steer_motor[0]);
+        DJIMotorEnable(steer_motor[1]);
+        DJIMotorEnable(steer_motor[2]);
+        DJIMotorEnable(steer_motor[3]);
     }
     else
     { // 正常工作
@@ -258,23 +529,31 @@ void ChassisTask()
         DJIMotorEnable(motor_rf);
         DJIMotorEnable(motor_lb);
         DJIMotorEnable(motor_rb);
+        DJIMotorEnable(steer_motor[0]);
+        DJIMotorEnable(steer_motor[1]);
+        DJIMotorEnable(steer_motor[2]);
+        DJIMotorEnable(steer_motor[3]);
     }
 
-    // 根据控制模式设定旋转速度
+    // 根据控制模式设定旋转速度,wz统一为rad/s
     switch (chassis_cmd_recv.chassis_mode)
     {
     case CHASSIS_NO_FOLLOW: // 底盘不旋转,但维持全向机动,一般用于调整云台姿态
         chassis_cmd_recv.wz = 0;
         break;
-    case CHASSIS_FOLLOW_GIMBAL_YAW: // 跟随云台,不单独设置pid,以误差角度平方为速度输出
-        chassis_cmd_recv.wz = -1.5f * chassis_cmd_recv.offset_angle * abs(chassis_cmd_recv.offset_angle);
+    case CHASSIS_FOLLOW_GIMBAL_YAW: { // 跟随云台,误差角度平方律输出(rad/s)
+        float offset_rad = chassis_cmd_recv.offset_angle * DEGREE_2_RAD;
+        chassis_cmd_recv.wz = -CHASSIS_FOLLOW_WZ_KP * offset_rad * fabsf(offset_rad);
         break;
-    case CHASSIS_ROTATE: // 自旋,同时保持全向机动;当前wz维持定值,后续增加不规则的变速策略
-        chassis_cmd_recv.wz = 4000;
+    }
+    case CHASSIS_ROTATE: // 自旋,同时保持全向机动;转速为MAX_CHASSIS_WZ_RADPS,后续增加不规则的变速策略
+        chassis_cmd_recv.wz = MAX_CHASSIS_WZ_RADPS;
         break;
     default:
         break;
     }
+    // wz限幅:跟随误差大时的瞬态输出与自旋转速都受此约束
+    LIMIT_MIN_MAX(chassis_cmd_recv.wz, -MAX_CHASSIS_WZ_RADPS, MAX_CHASSIS_WZ_RADPS);
 
     // 根据云台和底盘的角度offset将控制量映射到底盘坐标系上
     // 底盘逆时针旋转为角度正方向;云台命令的方向以云台指向的方向为x,采用右手系(x指向正北时y在正东)
@@ -284,8 +563,8 @@ void ChassisTask()
     chassis_vx = chassis_cmd_recv.vx * cos_theta - chassis_cmd_recv.vy * sin_theta;
     chassis_vy = chassis_cmd_recv.vx * sin_theta + chassis_cmd_recv.vy * cos_theta;
 
-    // 根据控制模式进行正运动学解算,计算底盘输出
-    MecanumCalculate();
+    // 根据控制模式进行舵轮运动学解算,计算各轮轮速与舵向角
+    SwerveCalculate();
 
     // 根据裁判系统的反馈数据和电容数据对输出限幅并设定闭环参考值
     LimitChassisOutput();
