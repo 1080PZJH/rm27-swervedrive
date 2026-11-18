@@ -142,7 +142,7 @@ void ChassisInit()
         .can_init_config.can_handle = &hcan2,
         .controller_param_init_config = {
             .speed_PID = { // 驱动轮速度环,参数见文件顶部 dbg_wheel_spd_*,可在线整定
-                .Kp = 0.f, // ref已修正为deg/s量纲,26×(1/57.3)≈0.45起步,架空在线微调
+                .Kp = 2.8f, // ref已修正为deg/s量纲,26×(1/57.3)≈0.45起步,架空在线微调
                 .Ki = 0,   // 0
                 .Kd = 0,   // 0
                 .IntegralLimit = 3000,
