@@ -134,6 +134,10 @@ void RobotCMDInit()
  */
 static void CalcOffsetAngle()
 {
+    // TODO 云台零点标定并启用FOLLOW后,删除下面这行,恢复真实offset计算
+    chassis_cmd_send.offset_angle = 0.0f;
+    return;
+
     // 别名angle提高可读性,不然太长了不好看,虽然基本不会动这个函数
     static float angle;
     angle = gimbal_fetch_data.yaw_motor_single_round_angle; // 从云台获取的当前yaw电机单圈角度
@@ -198,8 +202,8 @@ static void RemoteControlSet()
     //LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX);
 
     // 底盘参数,单位m/s(满杆=MAX_CHASSIS_V_MPS),目前没有加入小陀螺(调试似乎暂时没有必要)
-    chassis_cmd_send.vx = MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r_ / 660.0f; // _水平方向
-    chassis_cmd_send.vy = MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 1数值方向
+    chassis_cmd_send.vx = MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 右摇杆纵向=前进(x轴),满杆3.5m/s
+    chassis_cmd_send.vy = MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r_ / 660.0f; // 右摇杆水平=平移(y轴,向左为正)
 
     // 发射参数
     // if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],弹舱打开
@@ -309,14 +313,34 @@ static void MouseKeySet()
 }
 
 /**
- * @brief  紧急停止,包括遥控器左上侧拨轮打满/重要模块离线/双板通信失效等
+ * @brief  紧急停止,包括遥控器左上侧拨轮打满/遥控器离线/重要模块离线/双板通信失效等
  *         停止的阈值'300'待修改成合适的值,或改为开关控制.
- *
- * @todo   后续修改为遥控器离线则电机停止(关闭遥控器急停),通过给遥控器模块添加daemon实现
  *
  */
 static void EmergencyHandler()
 {
+    static uint8_t rc_lost_logged = 0; // 避免离线期间每周期(200Hz)重复打印
+
+    // 遥控器离线保护:daemon 100ms未收到帧判定离线,期间强制零力并断电舵向
+    // 离线时rc_data已被RCLostCallback清零,开关读数全为0,不会误触发恢复
+    // 恢复策略:重新上线后下一周期由RemoteControlSet/MouseKeySet重新接管,自动恢复运行
+    if (!RemoteControlIsOnline())
+    {
+        if (!rc_lost_logged)
+        {
+            LOGERROR("[CMD] remote control lost, chassis zero force");
+            rc_lost_logged = 1;
+        }
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+        chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+        chassis_cmd_send.estop = 1; // 额外断电舵向(轮毂由ZERO_FORCE分支断电)
+        shoot_cmd_send.shoot_mode = SHOOT_OFF;
+        shoot_cmd_send.friction_mode = FRICTION_OFF;
+        shoot_cmd_send.load_mode = LOAD_STOP;
+        return; // 离线时无需再判断拨轮急停
+    }
+    rc_lost_logged = 0;
+
     // 拨轮的向下拨超过一半进入急停模式.注意向打时下拨轮是正
     if (rc_data[TEMP].rc.dial > 300 || robot_state == ROBOT_STOP) // 还需添加重要应用和模块离线的判断
     {

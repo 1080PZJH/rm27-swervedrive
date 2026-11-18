@@ -56,7 +56,10 @@ void MX_GPIO_Init(void)
   __HAL_RCC_GPIOE_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(MA600_CS4_GPIO_Port, MA600_CS4_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOI, MA600_CS1_Pin|MA600_CS2_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(MA600_CS3_GPIO_Port, MA600_CS3_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(MAG_RST_GPIO_Port, MAG_RST_Pin, GPIO_PIN_RESET);
@@ -65,17 +68,24 @@ void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(CS1_ACCEL_GPIO_Port, CS1_ACCEL_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOE, MA600_CS2_Pin|MA600_CS1_Pin|MA600_CS3_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(MA600_CS4_GPIO_Port, MA600_CS4_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(CS1_GYRO_GPIO_Port, CS1_GYRO_Pin, GPIO_PIN_SET);
 
-  /*Configure GPIO pin : MA600_CS4_Pin */
-  GPIO_InitStruct.Pin = MA600_CS4_Pin;
+  /*Configure GPIO pins : MA600_CS1_Pin MA600_CS2_Pin */
+  GPIO_InitStruct.Pin = MA600_CS1_Pin|MA600_CS2_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  HAL_GPIO_Init(MA600_CS4_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOI, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : MA600_CS3_Pin */
+  GPIO_InitStruct.Pin = MA600_CS3_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(MA600_CS3_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : MAG_RST_Pin */
   GPIO_InitStruct.Pin = MAG_RST_Pin;
@@ -109,12 +119,12 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : MA600_CS2_Pin MA600_CS1_Pin MA600_CS3_Pin */
-  GPIO_InitStruct.Pin = MA600_CS2_Pin|MA600_CS1_Pin|MA600_CS3_Pin;
+  /*Configure GPIO pin : MA600_CS4_Pin */
+  GPIO_InitStruct.Pin = MA600_CS4_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+  HAL_GPIO_Init(MA600_CS4_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : CS1_GYRO_Pin */
   GPIO_InitStruct.Pin = CS1_GYRO_Pin;

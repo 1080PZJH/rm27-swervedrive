@@ -57,4 +57,11 @@ float MA600GetAngleDeg(uint8_t idx);
  */
 void MA600SetZeroOffset(uint8_t idx, float offset_rad);
 
+/* 寄存器链路自检(不依赖日志,调试器直接watch):
+ * dbg_ma600_probe_val[i*2+k] 依次是 0x0D(期望5)/0x1A(期望0),
+ * dbg_ma600_prodid为0x1F回读;只要probe_val里有非零值就说明寄存器"读"通了;dbg_ma600_errflag期望0 */
+extern uint8_t dbg_ma600_prodid[MA600_CNT];
+extern uint8_t dbg_ma600_errflag[MA600_CNT];
+extern uint8_t dbg_ma600_probe_val[MA600_CNT * 2];
+
 #endif // !MA600_TASK_H

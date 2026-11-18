@@ -56,12 +56,40 @@ void MA600TaskInit(void)
     LOGINFO("[ma600] %d encoder(s) registered on SPI2", MA600_CNT);
 }
 
+/* 寄存器链路自检:每500ms轮询一路,四路约2s刷完一轮
+ * 0x0D 是"读数是否通"的锚点(出厂5),0x1A 是错误标志(ERRMEM=0x04表示NVM忙时收到写命令→写被忽略) */
+#define MA600_PROBE_CNT 2
+static const uint8_t ma600_probe_regs[MA600_PROBE_CNT] = {
+    MA600_REG_FW,     // 0x0D 期望 5      —— 出厂默认,证明"读"是通的
+    MA600_REG_ERR,    // 0x1A 期望 0      —— bit2=ERRMEM bit7=NVMB
+};
+uint8_t dbg_ma600_prodid[MA600_CNT];                      // 兼容保留:读0x1F的结果,这颗实测为0(非60)
+uint8_t dbg_ma600_errflag[MA600_CNT];                     // = probe_val[i*2+1]
+uint8_t dbg_ma600_probe_val[MA600_CNT * MA600_PROBE_CNT]; // 按轮探针寄存器回读,顺序同ma600_probe_regs
+
 void MA600Task(void)
 {
+    static uint16_t reg_probe_div = 0;
+    static uint8_t probe_idx = 0;
     for (uint8_t i = 0; i < MA600_CNT; i++)
     {
         if (ma600[i] != NULL)
             MA600Update(ma600[i]);
+    }
+    if (++reg_probe_div >= 500)
+    {
+        reg_probe_div = 0;
+        dbg_ma600_reg_calls++;
+        if (probe_idx >= MA600_CNT)
+            probe_idx = 0;
+        if (ma600[probe_idx] != NULL)
+        {
+            for (uint8_t k = 0; k < MA600_PROBE_CNT; ++k)
+                dbg_ma600_probe_val[probe_idx * MA600_PROBE_CNT + k] =
+                    MA600ReadReg(probe_idx, ma600_probe_regs[k]);
+            dbg_ma600_errflag[probe_idx] = dbg_ma600_probe_val[probe_idx * MA600_PROBE_CNT + 1];
+        }
+        probe_idx++;
     }
 }
 
@@ -92,3 +120,4 @@ void MA600SetZeroOffset(uint8_t idx, float offset_rad)
         return;
     ma600[idx]->zero_offset_rad = offset_rad;
 }
+

@@ -30,9 +30,12 @@
 #define HALF_TRACK_WIDTH (TRACK_WIDTH / 2.0f)   // 半轮距
 #define PERIMETER_WHEEL (RADIUS_WHEEL * 2 * PI) // 轮子周长
 
-/* 步骤0:单位统一,轮线速度(m/s)→电机转子角速度(rad/s),与速度环反馈speed_aps同量纲 */
+/* 步骤0:单位统一,轮线速度(m/s)→电机转子角速度
+ * 注意:本框架DJI速度反馈speed_aps单位是deg/s(RPM_2_ANGLE_PER_SEC=360/60),故此处输出deg/s与其同量纲;
+ * 此前漏乘RAD_2_DEGREE,ref比反馈小57.3倍,满杆轮速只有设计值1/57(表现为"驱动轮不转/极慢")
+ */
 #define WHEEL_RADIUS_M (RADIUS_WHEEL / 1000.0f)
-#define WHEEL_V2ROTOR_W(v) ((v) / WHEEL_RADIUS_M * REDUCTION_RATIO_WHEEL)
+#define WHEEL_V2ROTOR_W(v) ((v) / WHEEL_RADIUS_M * REDUCTION_RATIO_WHEEL * RAD_2_DEGREE)
 
 /* 底盘应用包含的模块和信息存储,底盘是单例模式,因此不需要为底盘建立单独的结构体 */
 #ifdef CHASSIS_BOARD // 如果是底盘板,使用板载IMU获取底盘转动角速度
@@ -58,13 +61,13 @@ static DJIMotorInstance *steer_motor_lf, *steer_motor_rf, *steer_motor_lb, *stee
 
 /* ---------------------- 舵向上电回正 ---------------------- */
 #define STEER_CENTER_TIMEOUT_MS 3000u // 回正超时,超时后锁死当前位置
-#define STEER_CENTER_EPS 3.0f        // 回正到位阈值(deg,约3°)
+#define STEER_CENTER_EPS 0.5f        // 回正到位阈值(deg,约1°)
 // 数组下标统一为 [lf, rf, lb, rb]
 static DJIMotorInstance *steer_motor[4];
 // MA600实例号(CS1~CS4对应idx 0~3)与舵向电机的对应关系,按实际接线修改!
 static const uint8_t steer_ma600_idx[4] = {0, 1, 2, 3};
 // 回正目标角(deg,0~360): 把轮子摆正后,将MA600GetAngleDeg(idx)的读数填到这里
-static float steer_center_deg[4] = {0.f, 0.f, 0.f, 0.f};
+static float steer_center_deg[4] = {212.f, 0.f, 0.f, 0.f};
 static float steer_angle_cont[4];     // 连续化(消除0/360回绕)的舵向角(deg),作为DJI角度环OTHER_FEED
 static float steer_angle_prev[4];     // 上一拍单圈角(deg),用于unwrap
 static uint8_t steer_unwrap_started;  // 首拍同步标志
@@ -87,14 +90,24 @@ float dbg_steer_centering;   // 回正状态 1=进行中 0=已结束
 /* 角度环输出方向:正电流使MA600角度增大填1,减小填-1(极性反了会导致误差越推越大、输出顶满、电机飞转)
  * 下标 [0=lf, 1=rf, 2=lb, 3=rb],可在线修改
  */
-float dbg_steer_ang_dir[4] = {-1.f, 1.f, 1.f, 1.f};
+float dbg_steer_ang_dir[4] = {1.f, 1.f, 1.f, 1.f};
 
-/* 在线整定参数(SteerDebugUpdate每周期写回PID实例),初值与ChassisInit中的舵向PID配置一致 */
-float dbg_steer_ang_Kp = 35.0f, dbg_steer_ang_Ki = 5.0f, dbg_steer_ang_Kd = 0.0f;
-float dbg_steer_ang_MaxOut = 3000.0f, dbg_steer_ang_IntegralLimit = 500.0f;
-float dbg_steer_spd_Kp = 6.0f, dbg_steer_spd_Ki = 0.0f, dbg_steer_spd_Kd = 0.0f;
-float dbg_steer_spd_MaxOut = 15000.0f, dbg_steer_spd_IntegralLimit = 3000.0f;
-float dbg_steer_spd_Output_LPF_RC = 0.3f;
+/* 舵向角度环/速度环在线整定参数:初值由ChassisInit末尾从config同步,此处只声明
+ * (例外:dbg_steer_ang_dir是方向极性,属于接线属性不归config管,上面单独赋初值) */
+float dbg_steer_ang_Kp, dbg_steer_ang_Ki, dbg_steer_ang_Kd;
+float dbg_steer_ang_MaxOut, dbg_steer_ang_IntegralLimit;
+float dbg_steer_spd_Kp, dbg_steer_spd_Ki, dbg_steer_spd_Kd;
+float dbg_steer_spd_MaxOut, dbg_steer_spd_IntegralLimit;
+float dbg_steer_spd_Output_LPF_RC;
+
+/* 驱动轮速度环在线整定参数:同上,初值由ChassisInit末尾从config同步,此处只声明
+ * 四轮共用一套参数,改一个全部生效
+ */
+float dbg_wheel_spd_Kp, dbg_wheel_spd_Ki, dbg_wheel_spd_Kd;
+float dbg_wheel_spd_MaxOut, dbg_wheel_spd_IntegralLimit;
+float dbg_wheel_spd_Output_LPF_RC;
+/* 驱动轮调参观测:速度环参考/反馈/输出,下标[0=lf,1=rf,2=lb,3=rb] */
+float dbg_wheel_spd_ref[4], dbg_wheel_spd_meas[4], dbg_wheel_spd_out[4];
 
 /* ================= 舵轮运动学(移植自Rudder-Swerve-Control,步骤1/2) ================= */
 #define STEER_KIN_DIR 1.0f        // MA600连续角增大的方向与底盘逆时针(wz正向)一致填1,相反填-1,架空验证!
@@ -128,8 +141,8 @@ void ChassisInit()
     Motor_Init_Config_s chassis_motor_config = {
         .can_init_config.can_handle = &hcan2,
         .controller_param_init_config = {
-            .speed_PID = {
-                .Kp = 4.5, // 4.5
+            .speed_PID = { // 驱动轮速度环,参数见文件顶部 dbg_wheel_spd_*,可在线整定
+                .Kp = 0.f, // ref已修正为deg/s量纲,26×(1/57.3)≈0.45起步,架空在线微调
                 .Ki = 0,   // 0
                 .Kd = 0,   // 0
                 .IntegralLimit = 3000,
@@ -151,21 +164,21 @@ void ChassisInit()
         .can_init_config.can_handle = &hcan1,
         .controller_param_init_config = {
             .angle_PID = { // 舵向角度环(串级外环),参数见文件顶部 dbg_steer_ang_*,可在线整定
-                .Kp = 35.0f,
-                .Ki = 5.f,
+                .Kp = 155.0f,//35
+                .Ki = 0.f,
                 .Kd = 0.f,
                 .IntegralLimit = 500.f,
                 .MaxOut = 3000.f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit,
             },
             .speed_PID = { // 舵向速度环(内环,反馈单位deg/s),参数见 dbg_steer_spd_*
-                .Kp = 6.0f,
+                .Kp = 2.0f,
                 .Ki = 0.f,
                 .Kd = 0.f,
                 .IntegralLimit = 3000.f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .MaxOut = 15000.f,
-                .Output_LPF_RC = 0.3f,
+                .Output_LPF_RC = 0.f,
             },
         },
         .controller_setting_init_config = {
@@ -262,6 +275,28 @@ void ChassisInit()
     chassis_sub = SubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
     chassis_pub = PubRegister("chassis_feed", sizeof(Chassis_Upload_Data_s));
 #endif // ONE_BOARD
+
+    // PID参数单一来源同步:代码里改PID只改上面两个config,上电自动覆盖dbg_*初值;
+    // 之后EmberProbe在线改dbg_*仍然有效(下个控制周期经DebugUpdate写回电机实例)
+    dbg_wheel_spd_Kp = chassis_motor_config.controller_param_init_config.speed_PID.Kp;
+    dbg_wheel_spd_Ki = chassis_motor_config.controller_param_init_config.speed_PID.Ki;
+    dbg_wheel_spd_Kd = chassis_motor_config.controller_param_init_config.speed_PID.Kd;
+    dbg_wheel_spd_MaxOut = chassis_motor_config.controller_param_init_config.speed_PID.MaxOut;
+    dbg_wheel_spd_IntegralLimit = chassis_motor_config.controller_param_init_config.speed_PID.IntegralLimit;
+    dbg_wheel_spd_Output_LPF_RC = chassis_motor_config.controller_param_init_config.speed_PID.Output_LPF_RC;
+
+    dbg_steer_ang_Kp = chassis_steer_motor_config.controller_param_init_config.angle_PID.Kp;
+    dbg_steer_ang_Ki = chassis_steer_motor_config.controller_param_init_config.angle_PID.Ki;
+    dbg_steer_ang_Kd = chassis_steer_motor_config.controller_param_init_config.angle_PID.Kd;
+    dbg_steer_ang_MaxOut = chassis_steer_motor_config.controller_param_init_config.angle_PID.MaxOut;
+    dbg_steer_ang_IntegralLimit = chassis_steer_motor_config.controller_param_init_config.angle_PID.IntegralLimit;
+
+    dbg_steer_spd_Kp = chassis_steer_motor_config.controller_param_init_config.speed_PID.Kp;
+    dbg_steer_spd_Ki = chassis_steer_motor_config.controller_param_init_config.speed_PID.Ki;
+    dbg_steer_spd_Kd = chassis_steer_motor_config.controller_param_init_config.speed_PID.Kd;
+    dbg_steer_spd_MaxOut = chassis_steer_motor_config.controller_param_init_config.speed_PID.MaxOut;
+    dbg_steer_spd_IntegralLimit = chassis_steer_motor_config.controller_param_init_config.speed_PID.IntegralLimit;
+    dbg_steer_spd_Output_LPF_RC = chassis_steer_motor_config.controller_param_init_config.speed_PID.Output_LPF_RC;
 }
 
 /**
@@ -477,6 +512,31 @@ static void SteerDebugUpdate()
     dbg_steer_centering = (float)chassis_centering;
 }
 
+/**
+ * @brief 把驱动轮速度环调参所需的中间量拍平成全局变量,便于EmberProbe直接watch
+ * @note  与SteerDebugUpdate同款:每周期把dbg_wheel_spd_*写回四个驱动轮PID实例,
+ *        EmberProbe改完下个周期(-2ms)生效;四轮共用一套参数
+ */
+static void WheelDebugUpdate()
+{
+    DJIMotorInstance *drive_motor[4] = {motor_lf, motor_rf, motor_lb, motor_rb};
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        if (drive_motor[i] == NULL)
+            continue;
+        PIDInstance *spd = &drive_motor[i]->motor_controller.speed_PID;
+        spd->Kp = dbg_wheel_spd_Kp;
+        spd->Ki = dbg_wheel_spd_Ki;
+        spd->Kd = dbg_wheel_spd_Kd;
+        spd->MaxOut = dbg_wheel_spd_MaxOut;
+        spd->IntegralLimit = dbg_wheel_spd_IntegralLimit;
+        spd->Output_LPF_RC = dbg_wheel_spd_Output_LPF_RC;
+        dbg_wheel_spd_ref[i] = spd->Ref;
+        dbg_wheel_spd_meas[i] = spd->Measure;
+        dbg_wheel_spd_out[i] = spd->Output;
+    }
+}
+
 /* 机器人底盘控制核心任务 */
 void ChassisTask()
 {
@@ -490,7 +550,8 @@ void ChassisTask()
 
     // 舵向角连续化+上电回正
     SteerCenterUpdate();
-    SteerDebugUpdate(); // 同步调参用扁平变量
+    SteerDebugUpdate(); // 同步调参用扁平变量(舵向)
+    WheelDebugUpdate(); // 同步调参用扁平变量(驱动轮),并在线写回PID参数
     if (chassis_centering)
     { // 回正期间忽略遥控指令,轮毂保持不动,舵向由回正逻辑控制
         chassis_cmd_recv.vx = 0;
@@ -499,7 +560,7 @@ void ChassisTask()
         chassis_cmd_recv.chassis_mode = CHASSIS_NO_FOLLOW;
     }
 
-    SetPowerLimit(referee_data->GameRobotState.chassis_power_limit);//设置功率限制
+    //SetPowerLimit(referee_data->GameRobotState.chassis_power_limit);//设置功率限制
     // 遥控器急停:轮毂+舵向全部断电,优先级最高
     if (chassis_cmd_recv.estop)
     {
@@ -513,15 +574,15 @@ void ChassisTask()
         DJIMotorStop(steer_motor[3]);
     }
     else if (chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE)
-    { // 遥控器离线/指令为0时轮毂停止,但舵向保持:上电回正及调参不应依赖遥控器
+    { // 遥控器离线
         DJIMotorStop(motor_lf);
         DJIMotorStop(motor_rf);
         DJIMotorStop(motor_lb);
         DJIMotorStop(motor_rb);
-        DJIMotorEnable(steer_motor[0]);
-        DJIMotorEnable(steer_motor[1]);
-        DJIMotorEnable(steer_motor[2]);
-        DJIMotorEnable(steer_motor[3]);
+        DJIMotorStop(steer_motor[0]);
+        DJIMotorStop(steer_motor[1]);
+        DJIMotorStop(steer_motor[2]);
+        DJIMotorStop(steer_motor[3]);
     }
     else
     { // 正常工作
