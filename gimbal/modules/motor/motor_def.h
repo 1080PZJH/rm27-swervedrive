@@ -106,6 +106,8 @@ typedef enum
     M2006,
     LK9025,
     HT04,
+    DM4310,
+    DM4340,
 } Motor_Type_e;
 
 /**
