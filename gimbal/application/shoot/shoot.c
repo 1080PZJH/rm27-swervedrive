@@ -98,8 +98,44 @@ void ShootInit()
         },
         .motor_type = M2006 // 英雄使用m3508
     };
-    loader = DJIMotorInit(&loader_config);
+    Motor_Init_Config_s yaw_config = {
+        .can_init_config = {
+            .can_handle = &hcan3,
+            .tx_id = 4,
+        },
+        .controller_param_init_config = {
+            .angle_PID = {
+                .Kp = 8, // 8
+                .Ki = 0,
+                .Kd = 0,
+                .DeadBand = 0.1,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+                .IntegralLimit = 100,
 
+                .MaxOut = 500,
+            },
+            .speed_PID = {
+                .Kp = 50,  // 50
+                .Ki = 200, // 200
+                .Kd = 0,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+                .IntegralLimit = 3000,
+                .MaxOut = 20000,
+            },
+            .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
+            // 还需要增加角速度额外反馈指针,注意方向,ins_task.md中有c板的bodyframe坐标系说明
+            .other_speed_feedback_ptr = &gimba_IMU_data->Gyro[2],
+        },
+        .controller_setting_init_config = {
+            .angle_feedback_source = OTHER_FEED,
+            .speed_feedback_source = OTHER_FEED,
+            .outer_loop_type = ANGLE_LOOP,
+            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
+            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
+        },
+        .motor_type = GM6020};
+    loader = DJIMotorInit(&loader_config);
+    yaw_motor = DJIMotorInit(&yaw_config);
     shoot_pub = PubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
     shoot_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
 }
@@ -113,12 +149,14 @@ void ShootTask()
     // 对shoot mode等于SHOOT_STOP的情况特殊处理,直接停止所有电机(紧急停止)
     if (shoot_cmd_recv.shoot_mode == SHOOT_OFF)
     {
+        DJIMotorStop(yaw_motor);
         DJIMotorStop(friction_l);
         DJIMotorStop(friction_r);
         DJIMotorStop(loader);
     }
     else // 恢复运行
     {
+        DJIMotorEnable(yaw_motor);
         DJIMotorEnable(friction_l);
         DJIMotorEnable(friction_r);
         DJIMotorEnable(loader);
