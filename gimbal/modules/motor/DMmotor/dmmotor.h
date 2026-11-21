@@ -8,12 +8,13 @@
 
 #define DM_MOTOR_CNT 4
 
-#define DM_P_MIN  (-12.5f)
-#define DM_P_MAX  12.5f
-#define DM_V_MIN  (-45.0f)
-#define DM_V_MAX  45.0f
-#define DM_T_MIN  (-18.0f)
-#define DM_T_MAX   18.0f
+/* 不同型号DM电机的MIT协议量程: DM4310为V±30/T±10, DM4340为V±8/T±28 */
+typedef struct
+{
+    float p_min, p_max;
+    float v_min, v_max;
+    float t_min, t_max;
+} DMMotor_Limit_s;
 
 typedef struct 
 {
@@ -39,6 +40,7 @@ typedef struct
 typedef struct 
 {
     DM_Motor_Measure_s measure;
+    DMMotor_Limit_s limit; // 该电机型号对应的MIT协议量程
     Motor_Control_Setting_s motor_settings;
     PIDInstance current_PID;
     PIDInstance speed_PID;
@@ -72,5 +74,6 @@ void DMMotorEnable(DMMotorInstance *motor);
 
 void DMMotorStop(DMMotorInstance *motor);
 void DMMotorCaliEncoder(DMMotorInstance *motor);
-void DMMotorControlInit();
+void DMMotorControlInit(); // 每电机一个任务直接发力矩,与DMMotorControl()二选一
+void DMMotorControl();     // 在MotorControlTask中周期调用,含角度/速度串级PID
 #endif // !DMMOTOR

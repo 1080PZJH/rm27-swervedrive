@@ -25,6 +25,21 @@ static float uint_to_float(int x_int, float x_min, float x_max, int bits)
     return ((float)x_int) * span / ((float)((1 << bits) - 1)) + offset;
 }
 
+/* 依据电机型号选择MIT协议量程,DM4310与DM4340的速度/力矩范围不同 */
+static void DMMotorSetLimit(DMMotorInstance *motor, Motor_Type_e motor_type)
+{
+    switch (motor_type)
+    {
+    case DM4340:
+        motor->limit = (DMMotor_Limit_s){-12.5f, 12.5f, -8.0f, 8.0f, -28.0f, 28.0f};
+        break;
+    case DM4310:
+    default:
+        motor->limit = (DMMotor_Limit_s){-12.5f, 12.5f, -30.0f, 30.0f, -10.0f, 10.0f};
+        break;
+    }
+}
+
 static void DMMotorSetMode(DMMotor_Mode_e cmd, DMMotorInstance *motor)
 {
     memset(motor->motor_can_instace->tx_buff, 0xff, 7);  // 发送电机指令的时候前面7bytes都是0xff
@@ -43,13 +58,13 @@ static void DMMotorDecode(CANInstance *motor_can)
 
     measure->last_position = measure->position;
     tmp = (uint16_t)((rxbuff[1] << 8) | rxbuff[2]);
-    measure->position = uint_to_float(tmp, DM_P_MIN, DM_P_MAX, 16);
+    measure->position = uint_to_float(tmp, motor->limit.p_min, motor->limit.p_max, 16);
 
     tmp = (uint16_t)((rxbuff[3] << 4) | rxbuff[4] >> 4);
-    measure->velocity = uint_to_float(tmp, DM_V_MIN, DM_V_MAX, 12);
+    measure->velocity = uint_to_float(tmp, motor->limit.v_min, motor->limit.v_max, 12);
 
     tmp = (uint16_t)(((rxbuff[4] & 0x0f) << 8) | rxbuff[5]);
-    measure->torque = uint_to_float(tmp, DM_T_MIN, DM_T_MAX, 12);
+    measure->torque = uint_to_float(tmp, motor->limit.t_min, motor->limit.t_max, 12);
 
     measure->T_Mos = (float)rxbuff[6];
     measure->T_Rotor = (float)rxbuff[7];
@@ -67,13 +82,15 @@ DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config)
 {
     DMMotorInstance *motor = (DMMotorInstance *)malloc(sizeof(DMMotorInstance));
     memset(motor, 0, sizeof(DMMotorInstance));
-    
+
+    DMMotorSetLimit(motor, config->motor_type);
     motor->motor_settings = config->controller_setting_init_config;
     PIDInit(&motor->current_PID, &config->controller_param_init_config.current_PID);
     PIDInit(&motor->speed_PID, &config->controller_param_init_config.speed_PID);
     PIDInit(&motor->angle_PID, &config->controller_param_init_config.angle_PID);
     motor->other_angle_feedback_ptr = config->controller_param_init_config.other_angle_feedback_ptr;
     motor->other_speed_feedback_ptr = config->controller_param_init_config.other_speed_feedback_ptr;
+    motor->speed_feedforward_ptr = config->controller_param_init_config.speed_feedforward_ptr;
 
     config->can_init_config.can_module_callback = DMMotorDecode;
     config->can_init_config.id = motor;
@@ -134,15 +151,15 @@ void DMMotorTask(void const *argument)
         if (setting->motor_reverse_flag == MOTOR_DIRECTION_REVERSE)
             set *= -1;
        
-        LIMIT_MIN_MAX(set, DM_T_MIN, DM_T_MAX);
-        motor_send_mailbox.position_des = float_to_uint(0, DM_P_MIN, DM_P_MAX, 16);
-        motor_send_mailbox.velocity_des = float_to_uint(0, DM_V_MIN, DM_V_MAX, 12);
-        motor_send_mailbox.torque_des = float_to_uint(pid_ref, DM_T_MIN, DM_T_MAX, 12);
+        LIMIT_MIN_MAX(set, motor->limit.t_min, motor->limit.t_max);
+        motor_send_mailbox.position_des = float_to_uint(0, motor->limit.p_min, motor->limit.p_max, 16);
+        motor_send_mailbox.velocity_des = float_to_uint(0, motor->limit.v_min, motor->limit.v_max, 12);
+        motor_send_mailbox.torque_des = float_to_uint(set, motor->limit.t_min, motor->limit.t_max, 12);
         motor_send_mailbox.Kp = 0;
         motor_send_mailbox.Kd = 0;
 
         if(motor->stop_flag == MOTOR_STOP)
-            motor_send_mailbox.torque_des = float_to_uint(0, DM_T_MIN, DM_T_MAX, 12);
+            motor_send_mailbox.torque_des = float_to_uint(0, motor->limit.t_min, motor->limit.t_max, 12);
 
         motor->motor_can_instace->tx_buff[0] = (uint8_t)(motor_send_mailbox.position_des >> 8);
         motor->motor_can_instace->tx_buff[1] = (uint8_t)(motor_send_mailbox.position_des);
@@ -158,6 +175,77 @@ void DMMotorTask(void const *argument)
         osDelay(2);
     }
 }
+void DMMotorControl() // 在MotorControlTask中周期调用,与DMMotorControlInit()二选一
+{
+    DMMotor_Send_s motor_send_mailbox;
+    for (size_t i = 0; i < idx; i++)
+    {
+        DMMotorInstance *motor = dm_motor_instance[i];
+        Motor_Control_Setting_s *setting = &motor->motor_settings;
+        float pid_ref = motor->pid_ref;
+        float set = pid_ref;
+        float feedback, output;
+
+        // 根据闭环配置计算PID
+        if (setting->close_loop_type & ANGLE_LOOP)
+        {
+            // 角度环输出作为速度环参考
+            if (setting->angle_feedback_source == OTHER_FEED)
+                feedback = *motor->other_angle_feedback_ptr;
+            else
+                feedback = motor->measure.position;
+
+            output = PIDCalculate(&motor->angle_PID, feedback, pid_ref);
+            if (!(setting->close_loop_type & SPEED_LOOP))
+                set = output;
+            else
+                pid_ref = output;
+        }
+
+        if (setting->close_loop_type & SPEED_LOOP)
+        {
+            if (setting->speed_feedback_source == OTHER_FEED)
+                feedback = *motor->other_speed_feedback_ptr;
+            else
+                feedback = motor->measure.velocity;
+
+            set = PIDCalculate(&motor->speed_PID, feedback, pid_ref);
+        }
+
+        // 未配置闭环时直接透传pid_ref(力控模式)
+        if (!(setting->close_loop_type & (ANGLE_LOOP | SPEED_LOOP)))
+            set = pid_ref;
+
+        // 速度前馈为力矩量纲,直接叠加在闭环输出之后
+        if ((setting->feedforward_flag & SPEED_FEEDFORWARD) && motor->speed_feedforward_ptr)
+            set += *motor->speed_feedforward_ptr;
+
+        if (setting->motor_reverse_flag == MOTOR_DIRECTION_REVERSE)
+            set *= -1;
+
+        LIMIT_MIN_MAX(set, motor->limit.t_min, motor->limit.t_max);
+        motor_send_mailbox.position_des = float_to_uint(0, motor->limit.p_min, motor->limit.p_max, 16);
+        motor_send_mailbox.velocity_des = float_to_uint(0, motor->limit.v_min, motor->limit.v_max, 12);
+        motor_send_mailbox.torque_des = float_to_uint(set, motor->limit.t_min, motor->limit.t_max, 12);
+        motor_send_mailbox.Kp = 0;
+        motor_send_mailbox.Kd = 0;
+
+        if (motor->stop_flag == MOTOR_STOP)
+            motor_send_mailbox.torque_des = float_to_uint(0, motor->limit.t_min, motor->limit.t_max, 12);
+
+        motor->motor_can_instace->tx_buff[0] = (uint8_t)(motor_send_mailbox.position_des >> 8);
+        motor->motor_can_instace->tx_buff[1] = (uint8_t)(motor_send_mailbox.position_des);
+        motor->motor_can_instace->tx_buff[2] = (uint8_t)(motor_send_mailbox.velocity_des >> 4);
+        motor->motor_can_instace->tx_buff[3] = (uint8_t)(((motor_send_mailbox.velocity_des & 0xF) << 4) | (motor_send_mailbox.Kp >> 8));
+        motor->motor_can_instace->tx_buff[4] = (uint8_t)(motor_send_mailbox.Kp);
+        motor->motor_can_instace->tx_buff[5] = (uint8_t)(motor_send_mailbox.Kd >> 4);
+        motor->motor_can_instace->tx_buff[6] = (uint8_t)(((motor_send_mailbox.Kd & 0xF) << 4) | (motor_send_mailbox.torque_des >> 8));
+        motor->motor_can_instace->tx_buff[7] = (uint8_t)(motor_send_mailbox.torque_des);
+
+        CANTransmit(motor->motor_can_instace, 1);
+    }
+}
+
 void DMMotorControlInit()
 {
     char dm_task_name[5] = "dm";
