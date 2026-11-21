@@ -1,13 +1,14 @@
 #include "gimbal.h"
 #include "robot_def.h"
 #include "dji_motor.h"
+#include "dmmotor.h"
 #include "ins_task.h"
 #include "message_center.h"
 #include "general_def.h"
 #include "bmi088.h"
 
 static attitude_t *gimba_IMU_data; // 云台IMU数据
-static DJIMotorInstance *yaw_motor, *pitch_motor;
+static DMMotorInstance *yaw_motor, *pitch_motor, *fold_motor;
 
 static Publisher_t *gimbal_pub;                   // 云台应用消息发布者(云台反馈给cmd)
 static Subscriber_t *gimbal_sub;                  // cmd控制消息订阅者
@@ -144,30 +145,27 @@ void GimbalTask()
     {
     // 停止
     case GIMBAL_ZERO_FORCE:
-        DJIMotorStop(yaw_motor);
-        DJIMotorStop(pitch_motor);
+        DMMotorStop(yaw_motor);
+        DMMotorStop(pitch_motor);
+        DMMotorStop(fold_motor);
         break;
     // 使用陀螺仪的反馈,底盘根据yaw电机的offset跟随云台或视觉模式采用
     case GIMBAL_GYRO_MODE: // 后续只保留此模式
         DMMotorEnable(yaw_motor);
         DMMotorEnable(pitch_motor);
-        DMMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
-        DMMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
-        DMMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
-        DMMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
+        DMMotorEnable(fold_motor);
         DMMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
-        DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+        DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+        DMMotorSetRef(fold_motor, 0);
         break;
     // 云台自由模式,使用编码器反馈,底盘和云台分离,仅云台旋转,一般用于调整云台姿态(英雄吊射等)/能量机关
     case GIMBAL_FREE_MODE: // 后续删除,或加入云台追地盘的跟随模式(响应速度更快)
         DMMotorEnable(yaw_motor);
         DMMotorEnable(pitch_motor);
-        DMMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
-        DMMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
-        DMMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
-        DMMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
+        DMMotorEnable(fold_motor);
         DMMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
         DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+        DMMotorSetRef(fold_motor, 0);
         break;
     default:
         break;
