@@ -55,12 +55,12 @@ static volatile float dbg_yaw_angle_maxout; // yaw角度环输出限幅(速度�
 void GimbalInit()
 {   
     gimba_IMU_data = INS_Init(); // IMU先初始化,获取姿态数据指针赋给yaw电机的其他数据来源
-    // YAW: FDCAN3 ID1, 反馈Master ID 0x11, DM4310
+    // YAW: FDCAN3 ID1, 反馈Master ID 1, DM4310
     Motor_Init_Config_s yaw_config = {
         .can_init_config = {
             .can_handle = &hcan3,
             .tx_id = 1,
-            .rx_id = 0x11,
+            .rx_id = 1,
         },
         .controller_param_init_config = {
             .angle_PID = {
@@ -92,12 +92,12 @@ void GimbalInit()
         },
         .motor_type = DM4310,
     };
-    // PITCH: FDCAN3 ID2, 反馈Master ID 0x12, DM4310
+    // PITCH: FDCAN3 ID2, 反馈Master ID 2, DM4310
     Motor_Init_Config_s pitch_config = {
         .can_init_config = {
             .can_handle = &hcan3,
             .tx_id = 2,
-            .rx_id = 0x12,
+            .rx_id = 2,
         },
         .controller_param_init_config = {
             .angle_PID = {
@@ -130,12 +130,12 @@ void GimbalInit()
         },
         .motor_type = DM4310,
     };
-    // FOLD: FDCAN3 ID3, 反馈Master ID 0x13, DM4340
+    // FOLD: FDCAN3 ID3, 反馈Master ID 3, DM4340
     Motor_Init_Config_s fold_config = {
         .can_init_config = {
             .can_handle = &hcan3,
             .tx_id = 3,
-            .rx_id = 0x13,
+            .rx_id = 3,
         },
         .controller_param_init_config = {
             .angle_PID = {
