@@ -7,9 +7,9 @@
 #include "general_def.h"
 
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
-static DJIMotorInstance *friction_l, *friction_r, *loader; // 拨盘电机
+static DJIMotorInstance *friction_l, *friction_r, *loader, *yaw_motor; // 拨盘电机
 // static servo_instance *lid; 需要增加弹舱盖
-
+static attitude_t *shoot_imu;
 static Publisher_t *shoot_pub;
 static Shoot_Ctrl_Cmd_s shoot_cmd_recv; // 来自cmd的发射控制信息
 static Subscriber_t *shoot_sub;
@@ -20,6 +20,12 @@ static float hibernate_time = 0, dead_time = 0;
 
 void ShootInit()
 {
+    {
+    shoot_imu = INS_Init();   // 重复调用会直接返回已有指针,见 ins_task.c L81-L86
+    ...
+    .other_angle_feedback_ptr = &shoot_imu->YawTotalAngle,
+    .other_speed_feedback_ptr = &shoot_imu->Gyro[2],
+    }
     // 左摩擦轮
     Motor_Init_Config_s friction_config = {
         .can_init_config = {
