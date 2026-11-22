@@ -55,7 +55,7 @@ static volatile float dbg_yaw_angle_maxout; // yaw角度环输出限幅(速度�
 void GimbalInit()
 {   
     gimba_IMU_data = INS_Init(); // IMU先初始化,获取姿态数据指针赋给yaw电机的其他数据来源
-    // YAW: FDCAN3 ID1, 反馈Master ID 1, DM4310
+    // YAW: FDCAN3 ID1, 反馈Master ID 1, DM4310, 配置与chassis的DM4310一致
     Motor_Init_Config_s yaw_config = {
         .can_init_config = {
             .can_handle = &hcan3,
@@ -64,21 +64,20 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 5, // 角度环输出为速度参考(rad/s),串级启用后调
-                .Ki = 0,
-                .Kd = 0,
-                .DeadBand = 0,
+                .Kp = 0.07, // 角度环输出为速度参考(rad/s)
+                .Ki = 0.005,
+                .Kd = 0.0005,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 100,
-                .MaxOut = 10, // 速度参考限幅(rad/s)
+                .MaxOut = 3, // 速度参考限幅(rad/s)
             },
             .speed_PID = {
-                .Kp = 20,  // 速度环起步,在线逐步翻倍验证
-                .Ki = 0,   // Kp稳了再加
+                .Kp = 2.3,
+                .Ki = 0,
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 1.0f, // 力矩量纲积分限幅(N·m)
-                .MaxOut = 3.0f,        // 力矩限幅(N·m),DM4310最大10
+                .IntegralLimit = 5,
+                .MaxOut = 3, // 力矩限幅(N·m),DM4310最大10
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
             .other_speed_feedback_ptr = &gimba_IMU_data->Gyro[2],
@@ -86,8 +85,8 @@ void GimbalInit()
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
             .speed_feedback_source = OTHER_FEED,
-            .outer_loop_type = SPEED_LOOP, // 保持单速度环调试,稳定后改ANGLE_LOOP并打开角度环
-            .close_loop_type = SPEED_LOOP,
+            .outer_loop_type = ANGLE_LOOP,
+            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_REVERSE,
         },
         .motor_type = DM4310,
@@ -152,7 +151,7 @@ void GimbalInit()
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 5,
-                .MaxOut = 3, // 力矩限幅(N·m),DM4340最大28
+                .MaxOut = 3, // 力矩限幅(N·m),DM4310最大10
             },
         },
         .controller_setting_init_config = {
@@ -162,7 +161,7 @@ void GimbalInit()
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
         },
-        .motor_type = DM4340,
+        .motor_type = DM4310,
     };
     // 电机对total_angle闭环,上电时为零,会保持静止,收到遥控器数据再动
     yaw_motor = DMMotorInit(&yaw_config);
