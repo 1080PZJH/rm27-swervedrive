@@ -38,6 +38,7 @@ JLinkLog.txt
 JLinkSettings.ini
 *.log
 **/.vscode/ipch/
+/.vscode/
 .idea/
 
 # ---------- 本地工具配置（跟着每台电脑走）----------
