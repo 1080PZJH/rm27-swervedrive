@@ -40,7 +40,7 @@
 #define TRACK_WIDTH 427             // 横向轮距(左右平移方向)
 #define CENTER_GIMBAL_OFFSET_X 0    // 云台旋转中心距底盘几何中心的距离,前后方向,云台位于正中心时默认设为0
 #define CENTER_GIMBAL_OFFSET_Y 0    // 云台旋转中心距底盘几何中心的距离,左右方向,云台位于正中心时默认设为0
-#define RADIUS_WHEEL 191            // 轮子半径(mm,若此处填的是直径,下面的WHEEL_RADIUS_M需再除2)
+#define RADIUS_WHEEL 55            // 轮子半径(mm,若此处填的是直径,下面的WHEEL_RADIUS_M需再除2)
 /* 3508去减速箱+自制减速箱,编码器量测的是转子速度,故需按减速比换算到输出轴 */
 #define REDUCTION_RATIO_WHEEL 15.8f // 驱动轮减速比(自制减速箱)
 #define REDUCTION_RATIO_STEER 8.0f  // 舵向电机减速比(自制减速箱),MA600装在输出轴上量绝对角

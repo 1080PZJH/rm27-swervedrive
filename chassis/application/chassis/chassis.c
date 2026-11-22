@@ -67,7 +67,7 @@ static DJIMotorInstance *steer_motor[4];
 // MA600实例号(CS1~CS4对应idx 0~3)与舵向电机的对应关系,按实际接线修改!
 static const uint8_t steer_ma600_idx[4] = {0, 1, 2, 3};
 // 回正目标角(deg,0~360): 把轮子摆正后,将MA600GetAngleDeg(idx)的读数填到这里
-static float steer_center_deg[4] = {212.f, 0.f, 0.f, 0.f};
+static float steer_center_deg[4] = {59.05f,205.92f,7.95f, 130.0f};
 static float steer_angle_cont[4];     // 连续化(消除0/360回绕)的舵向角(deg),作为DJI角度环OTHER_FEED
 static float steer_angle_prev[4];     // 上一拍单圈角(deg),用于unwrap
 static uint8_t steer_unwrap_started;  // 首拍同步标志
@@ -121,7 +121,7 @@ static const float wheel_pos_x[4] = {HALF_WHEEL_BASE_M, HALF_WHEEL_BASE_M, -HALF
 static const float wheel_pos_y[4] = {HALF_TRACK_WIDTH_M, -HALF_TRACK_WIDTH_M, HALF_TRACK_WIDTH_M, -HALF_TRACK_WIDTH_M};
 
 /* 驱动轮电机安装方向:输出正转使轮子向前滚填1,向后填-1;初值沿用旧全向解算的vx正负号,架空逐轮验证后修正 */
-static const float wheel_dir_sign[4] = {-1.f, -1.f, 1.f, 1.f};
+static const float wheel_dir_sign[4] = {-1.f, -1.f, -1.f, 1.f};
 
 static float swerve_angle[4];      // 各舵相对正前方的目标角(deg,逆时针为正),速度趋零时保持不变
 static float steer_target_cont[4]; // 舵向目标(MA600连续角坐标,deg),供EmberProbe观察
