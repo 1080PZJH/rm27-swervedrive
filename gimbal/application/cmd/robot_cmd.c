@@ -17,6 +17,13 @@
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
 #define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
 
+// pitch软件限位(IMU姿态角,rad),按云台实际机械限位调整,防止角度环打限位
+#define PITCH_ANGLE_MAX (0.80f)
+#define PITCH_ANGLE_MIN (-0.5f)
+
+// 遥控器摇杆死区,摇杆输出范围±660,低于该值视为回中(0),避免松手后残留小速度导致云台缓慢漂移
+#define ROCK_DEADBAND (20.0f)
+
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
 #include "can_comm.h"
@@ -116,7 +123,7 @@ static void RemoteControlSet()
     // 控制底盘和云台运行模式,云台待添加,云台是否始终使用IMU数据?
     if (switch_is_down(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[下],底盘跟随云台
     {
-        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+        chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
         gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     }
     else if (switch_is_mid(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[中],底盘和云台分离,底盘保持不转动
@@ -124,6 +131,11 @@ static void RemoteControlSet()
         chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
         gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
     }
+    // else if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],小陀螺控制
+    // {
+    //     chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+    //     gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
+    // }
 
     // 云台参数,确定云台控制数据
     if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 左侧开关状态为[中],视觉模式
@@ -134,20 +146,26 @@ static void RemoteControlSet()
     // 左侧开关状态为[下],或视觉未识别到目标,纯遥控器拨杆控制
     if (switch_is_down(rc_data[TEMP].rc.switch_left) || vision_recv_data->target_state == NO_TARGET)
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
-        gimbal_cmd_send.yaw += 0.005f * (float)rc_data[TEMP].rc.rocker_l_;
-        gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1;
+        // 临时:yaw单速度环调试,摇杆直接映射±2rad/s速度参考(松手=0停转);
+        // 速度环调好后切串级时必须恢复角度增量模式: gimbal_cmd_send.yaw += 0.005f * rocker_l_
+        if ((float)rc_data[TEMP].rc.rocker_l_ > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l_ < -ROCK_DEADBAND)
+            gimbal_cmd_send.yaw = 2.0f * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f;
+        else
+            gimbal_cmd_send.yaw = 0;
+        gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1; // 角度增量,作为串级角度环参考
     }
     // 云台软件限位
+    //LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX);
 
-    // 底盘参数,目前没有加入小陀螺(调试似乎暂时没有必要),系数需要调整
-    chassis_cmd_send.vx = 10.0f * (float)rc_data[TEMP].rc.rocker_r_; // _水平方向
-    chassis_cmd_send.vy = 10.0f * (float)rc_data[TEMP].rc.rocker_r1; // 1数值方向
+    // 底盘参数,单位m/s(满杆=MAX_CHASSIS_V_MPS),目前没有加入小陀螺(调试似乎暂时没有必要)
+    chassis_cmd_send.vx = -MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 右摇杆纵向=前进(x轴),满杆3.5m/s
+    chassis_cmd_send.vy =  MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r_ / 660.0f; // 右摇杆水平=平移(y轴,向左为正)
 
     // 发射参数
-    if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],弹舱打开
-        ;                                            // 弹舱舵机控制,待添加servo_motor模块,开启
-    else
-        ; // 弹舱舵机控制,待添加servo_motor模块,关闭
+    // if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],弹舱打开
+    //     ;                                            // 弹舱舵机控制,待添加servo_motor模块,开启
+    // else
+    //     ; // 弹舱舵机控制,待添加servo_motor模块,关闭
 
     // 摩擦轮控制,拨轮向上打为负,向下为正
     if (rc_data[TEMP].rc.dial < -100) // 向上超过100,打开摩擦轮
