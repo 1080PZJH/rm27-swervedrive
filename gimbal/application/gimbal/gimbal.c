@@ -1,6 +1,7 @@
 #include "gimbal.h"
 #include "robot_def.h"
 #include "dmmotor.h"
+#include "dji_motor.h"
 #include "ins_task.h"
 #include "message_center.h"
 #include "general_def.h"
@@ -9,6 +10,8 @@
 
 static attitude_t *gimba_IMU_data; // 云台IMU数据
 static DMMotorInstance *yaw_motor, *pitch_motor, *fold_motor;
+static DJIMotorInstance *small_yaw;        // 小yaw(GM6020,FDCAN2 ID4),大小yaw协同的内环
+static float fold_ref = 0; // fold角度参考(rad),双板结构体中无此字段,本地保持,后续过洞模式在此接入
 
 static Publisher_t *gimbal_pub;                   // 云台应用消息发布者(云台反馈给cmd)
 static Subscriber_t *gimbal_sub;                  // cmd控制消息订阅者
@@ -129,7 +132,7 @@ void GimbalInit()
         },
         .motor_type = DM4310,
     };
-    // FOLD: FDCAN3 ID3, 反馈Master ID 3, DM4340
+    // FOLD: FDCAN3 ID3, 反馈Master ID 3, DM4310
     Motor_Init_Config_s fold_config = {
         .can_init_config = {
             .can_handle = &hcan3,
@@ -167,6 +170,42 @@ void GimbalInit()
     yaw_motor = DMMotorInit(&yaw_config);
     pitch_motor = DMMotorInit(&pitch_config);
     fold_motor = DMMotorInit(&fold_config);
+
+    // 小yaw: FDCAN2 ID4, GM6020,角度+速度串级,默认保持上电位置
+    // 后续实现大小yaw协同:反馈改为IMU(other_angle_feedback_ptr),并引入大yaw力矩前馈
+    Motor_Init_Config_s small_yaw_config = {
+        .can_init_config = {
+            .can_handle = &hcan2, // FDCAN2
+            .tx_id = 4,
+        },
+        .controller_param_init_config = {
+            .angle_PID = {
+                .Kp = 8,
+                .Ki = 0,
+                .Kd = 0,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+                .IntegralLimit = 100,
+                .MaxOut = 500, // 速度参考限幅(度/秒)
+            },
+            .speed_PID = {
+                .Kp = 50,
+                .Ki = 200,
+                .Kd = 0,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+                .IntegralLimit = 3000,
+                .MaxOut = 20000, // GM6020电压指令限幅
+            },
+        },
+        .controller_setting_init_config = {
+            .angle_feedback_source = MOTOR_FEED,
+            .speed_feedback_source = MOTOR_FEED,
+            .outer_loop_type = ANGLE_LOOP,
+            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
+            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
+        },
+        .motor_type = GM6020,
+    };
+    small_yaw = DJIMotorInit(&small_yaw_config);
 
     // PID参数镜像读入初值,此后以镜像为准(GimbalTask每周期写回电机实例)
     dbg_speed_kp = pitch_motor->speed_PID.Kp;
@@ -210,24 +249,29 @@ void GimbalTask()
         DMMotorStop(yaw_motor);
         DMMotorStop(pitch_motor);
         DMMotorStop(fold_motor);
+        DJIMotorStop(small_yaw);
         break;
     // 使用陀螺仪的反馈,底盘根据yaw电机的offset跟随云台或视觉模式采用
     case GIMBAL_GYRO_MODE: // 后续只保留此模式
         DMMotorEnable(yaw_motor);
         DMMotorEnable(pitch_motor);
         DMMotorEnable(fold_motor);
+        DJIMotorEnable(small_yaw);
         DMMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
         DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // pitch角度参考(rad),robot_cmd中做角度增量和软件限位
-        DMMotorSetRef(fold_motor, gimbal_cmd_recv.fold); // fold角度参考(rad),robot_cmd中做角度增量和软件限位
+        DMMotorSetRef(fold_motor, fold_ref); // fold角度参考(rad),本地变量保持,过洞模式时修改fold_ref实现折叠
+        DJIMotorSetRef(small_yaw, 0); // 保持上电位置,大小yaw协同实现后改为外部参考角度
         break;
     // 云台自由模式,使用编码器反馈,底盘和云台分离,仅云台旋转,一般用于调整云台姿态(英雄吊射等)/能量机关
     case GIMBAL_FREE_MODE: // 后续删除,或加入云台追地盘的跟随模式(响应速度更快)
         DMMotorEnable(yaw_motor);
         DMMotorEnable(pitch_motor);
         DMMotorEnable(fold_motor);
+        DJIMotorEnable(small_yaw);
         DMMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
         DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // pitch角度参考(rad),robot_cmd中做角度增量和软件限位
-        DMMotorSetRef(fold_motor, gimbal_cmd_recv.fold); // fold角度参考(rad),robot_cmd中做角度增量和软件限位
+        DMMotorSetRef(fold_motor, fold_ref); // fold角度参考(rad),本地变量保持,过洞模式时修改fold_ref实现折叠
+        DJIMotorSetRef(small_yaw, 0); // 保持上电位置,大小yaw协同实现后改为外部参考角度
         break;
     default:
         break;

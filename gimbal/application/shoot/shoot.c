@@ -8,7 +8,7 @@
 
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
 static DJIMotorInstance *friction_l, *friction_r, *loader; // 摩擦轮与拨盘电机
-static DJIMotorInstance *small_yaw;                        // 发射机构小yaw(GM6020)
+// 小yaw(GM6020)已迁移至gimbal模块,用于大小yaw协同控制
 // static servo_instance *lid; 需要增加弹舱盖
 
 static Publisher_t *shoot_pub;
@@ -101,41 +101,6 @@ void ShootInit()
     };
     loader = DJIMotorInit(&loader_config);
 
-    // 小yaw: FDCAN2 ID4, GM6020,角度+速度串级,默认保持上电位置
-    Motor_Init_Config_s small_yaw_config = {
-        .can_init_config = {
-            .can_handle = &hcan2, // FDCAN2
-            .tx_id = 4,
-        },
-        .controller_param_init_config = {
-            .angle_PID = {
-                .Kp = 8,
-                .Ki = 0,
-                .Kd = 0,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 100,
-                .MaxOut = 500, // 速度参考限幅(度/秒)
-            },
-            .speed_PID = {
-                .Kp = 50,
-                .Ki = 200,
-                .Kd = 0,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 3000,
-                .MaxOut = 20000, // GM6020电压指令限幅
-            },
-        },
-        .controller_setting_init_config = {
-            .angle_feedback_source = MOTOR_FEED,
-            .speed_feedback_source = MOTOR_FEED,
-            .outer_loop_type = ANGLE_LOOP,
-            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
-            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
-        },
-        .motor_type = GM6020,
-    };
-    small_yaw = DJIMotorInit(&small_yaw_config);
-
     shoot_pub = PubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
     shoot_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
 }
@@ -152,15 +117,12 @@ void ShootTask()
         DJIMotorStop(friction_l);
         DJIMotorStop(friction_r);
         DJIMotorStop(loader);
-        DJIMotorStop(small_yaw);
     }
     else // 恢复运行
     {
         DJIMotorEnable(friction_l);
         DJIMotorEnable(friction_r);
         DJIMotorEnable(loader);
-        DJIMotorEnable(small_yaw);
-        DJIMotorSetRef(small_yaw, 0); // 保持上电位置,需要跟随时在此处改成外部参考角度
     }
 
     // 如果上一次触发单发或3发指令的时间加上不应期仍然大于当前时间(尚未休眠完毕),直接返回即可
