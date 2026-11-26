@@ -33,9 +33,16 @@ static void CANAddFilter(CANInstance *_instance)
 
     can_filter_conf.FilterMode = CAN_FILTERMODE_IDLIST;                                                       // 使用id list模式,即只有将rxid添加到过滤器中才会接收到,其他报文会被过滤
     can_filter_conf.FilterScale = CAN_FILTERSCALE_16BIT;                                                      // 使用16位id模式,即只有低16位有效
-    can_filter_conf.FilterFIFOAssignment = (_instance->tx_id & 1) ? CAN_RX_FIFO0 : CAN_RX_FIFO1;              // 奇数id的模块会被分配到FIFO0,偶数id的模块会被分配到FIFO1
+    // 双板联调修正: CANComm(tx 0x311)单独分配到FIFO1独享,避免其4帧突发与舵向反馈(0x201/0x203,各1kHz)
+    // 在FIFO0中竞争3深缓冲导致溢出丢帧;舵向反馈高频但可容忍单帧丢失,全部并入FIFO0
+    can_filter_conf.FilterFIFOAssignment = (_instance->tx_id == 0x311) ? CAN_RX_FIFO1 : CAN_RX_FIFO0;
     can_filter_conf.SlaveStartFilterBank = 14;                                                                // 从第14个过滤器开始配置从机过滤器(在STM32的BxCAN控制器中CAN2是CAN1的从机)
     can_filter_conf.FilterIdLow = _instance->rx_id << 5;                                                      // 过滤器寄存器的低16位,因为使用STDID,所以只有低11位有效,高5位要填0
+    // 16bit list模式每个bank匹配FR1高/低16位+FR2高/低16位共4个ID,未显式清零的3个字段是栈垃圾,
+    // 垃圾值若撞上0x312等ID,该帧会被序号更小的bank截走(最小bank匹配规则),进错FIFO导致丢帧
+    can_filter_conf.FilterIdHigh = 0;
+    can_filter_conf.FilterMaskIdHigh = 0;
+    can_filter_conf.FilterMaskIdLow = 0;
     can_filter_conf.FilterBank = _instance->can_handle == &hcan1 ? (can1_filter_idx++) : (can2_filter_idx++); // 根据can_handle判断是CAN1还是CAN2,然后自增
     can_filter_conf.FilterActivation = CAN_FILTER_ENABLE;                                                     // 启用过滤器
 
