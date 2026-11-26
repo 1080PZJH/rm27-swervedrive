@@ -48,8 +48,9 @@ void OSTaskInit()
     osThreadDef(robottask, StartROBOTTASK, osPriorityNormal, 0, 1024);
     robotTaskHandle = osThreadCreate(osThread(robottask), NULL);
 
-    osThreadDef(uitask, StartUITASK, osPriorityNormal, 0, 512);
-    uiTaskHandle = osThreadCreate(osThread(uitask), NULL);
+    // 双板模式下裁判系统在底盘板,云台板无UI数据源,不启动UI任务
+    // osThreadDef(uitask, StartUITASK, osPriorityNormal, 0, 512);
+    // uiTaskHandle = osThreadCreate(osThread(uitask), NULL);
 
    // HTMotorControlInit(); // 没有注册HT电机则不会执行
 }
