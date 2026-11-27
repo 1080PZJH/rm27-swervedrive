@@ -22,6 +22,11 @@ static BMI088Instance *bmi088; // 云台IMU
 
 static float pitch_gravity_ff; // pitch重力前馈力矩(N·m),= dbg_gravity_ff_k * cos(IMU Pitch)
 
+// 带方向系数的IMU反馈缓冲:robot_def.h的GYRO2GIMBAL_DIR_*宏生效于此,
+// 电机闭环只读这些缓冲,实测轴向/符号反了改宏即可,不用动控制代码
+static float yaw_gyro_fb, pitch_gyro_fb;   // 速度反馈(Gyro,rad/s)
+static float yaw_angle_fb, pitch_angle_fb; // 角度反馈(YawTotalAngle/Pitch,rad)
+
 // EmberProbe调试镜像变量:堆指针(pitch_motor/gimba_IMU_data)无法被采样工具解引用,
 // 在任务中把关键字段镜像到这些static变量上供监视采样
 static volatile float dbg_pitch_ref;       // 速度环参考值
@@ -48,6 +53,7 @@ static volatile float dbg_yaw_ref;       // 速度环参考(rad/s,单环调试�
 static volatile float dbg_yaw_gyro;      // IMU Gyro[2] 速度反馈(rad/s)
 static volatile float dbg_yaw_output;    // 速度环输出(力矩指令,N·m)
 static volatile float dbg_yaw_angle;     // IMU YawTotalAngle(rad)
+static volatile float dbg_yaw_angle_out; // 角度环输出(=速度参考,rad/s)
 static volatile float dbg_yaw_current;   // 实际力矩反馈(N·m)
 static volatile Motor_Working_Type_e dbg_yaw_stop; // 使能状态
 // yaw参数镜像(双向同步,同pitch机制)
@@ -61,35 +67,35 @@ void GimbalInit()
     // YAW: FDCAN3 ID1, 反馈Master ID 1, DM4310, 配置与chassis的DM4310一致
     Motor_Init_Config_s yaw_config = {
         .can_init_config = {
-            .can_handle = &hcan3,
+            .can_handle = &hcan2,
             .tx_id = 1,
-            .rx_id = 1,
+            .rx_id = 0,
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 0.07, // 角度环输出为速度参考(rad/s)
-                .Ki = 0.005,
-                .Kd = 0.0005,
+                .Kp = 0.6, // 角度环输出为速度参考(rad/s),实测标定值(手掰回位干脆无振荡)
+                .Ki = 0,
+                .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 100,
-                .MaxOut = 3, // 速度参考限幅(rad/s)
+                .IntegralLimit = 1,
+                .MaxOut = 2, // 速度参考限幅(rad/s)
             },
             .speed_PID = {
-                .Kp = 2.3,
+                .Kp = 8,
                 .Ki = 0,
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 5,
-                .MaxOut = 3, // 力矩限幅(N·m),DM4310最大10
+                .MaxOut = 2, // 力矩限幅(N·m),DM4310最大10
             },
-            .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
-            .other_speed_feedback_ptr = &gimba_IMU_data->Gyro[2],
+            .other_angle_feedback_ptr = &yaw_angle_fb,
+            .other_speed_feedback_ptr = &yaw_gyro_fb, // 负号用robot_def.h的GYRO2GIMBAL_DIR_YAW=-1表达,勿用-&(指针算术bug)
         },
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
             .speed_feedback_source = OTHER_FEED,
             .outer_loop_type = ANGLE_LOOP,
-            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
+            .close_loop_type = ANGLE_LOOP | SPEED_LOOP, // 串级:角度环(IMU多圈角)→速度环(IMU角速度)→力矩
             .motor_reverse_flag = MOTOR_DIRECTION_REVERSE,
         },
         .motor_type = DM4310,
@@ -118,8 +124,8 @@ void GimbalInit()
                 .IntegralLimit = 5,
                 .MaxOut = 3,
             },
-            .other_angle_feedback_ptr = &gimba_IMU_data->Pitch,
-            .other_speed_feedback_ptr = &gimba_IMU_data->Gyro[0],
+            .other_angle_feedback_ptr = &pitch_angle_fb,
+            .other_speed_feedback_ptr = &pitch_gyro_fb,
             .speed_feedforward_ptr = &pitch_gravity_ff, // 重力前馈力矩,叠加在速度环输出之后
         },
         .controller_setting_init_config = {
@@ -282,6 +288,11 @@ void GimbalTask()
     // ...
 
     // 设置反馈数据,主要是imu和yaw的ecd
+    // 先更新带方向系数的IMU反馈缓冲,电机闭环与dbg镜像统一读缓冲
+    yaw_gyro_fb    = GYRO2GIMBAL_DIR_YAW * gimba_IMU_data->Gyro[2];
+    pitch_gyro_fb  = GYRO2GIMBAL_DIR_PITCH * gimba_IMU_data->Gyro[0];
+    yaw_angle_fb   = GYRO2GIMBAL_DIR_YAW * gimba_IMU_data->YawTotalAngle;
+    pitch_angle_fb = GYRO2GIMBAL_DIR_PITCH * gimba_IMU_data->Pitch;
     gimbal_feedback_data.gimbal_imu_data = *gimba_IMU_data;
     // DM反馈为输出轴弧度(±12.5rad),转换为0~360°供底盘跟随
     float yaw_deg = fmodf(yaw_motor->measure.position * 57.29578f, 360.0f);
@@ -291,7 +302,7 @@ void GimbalTask()
 
     // 更新调试镜像变量
     dbg_pitch_ref = pitch_motor->pid_ref;
-    dbg_pitch_gyro = gimba_IMU_data->Gyro[0];
+    dbg_pitch_gyro = pitch_gyro_fb;
     dbg_pitch_output = pitch_motor->speed_PID.Output;
     dbg_pitch_torque = pitch_motor->measure.torque;
     dbg_pitch_err = pitch_motor->speed_PID.Err;
@@ -303,9 +314,10 @@ void GimbalTask()
 
     // yaw调试镜像更新
     dbg_yaw_ref = yaw_motor->pid_ref;
-    dbg_yaw_gyro = gimba_IMU_data->Gyro[2];
+    dbg_yaw_gyro = yaw_gyro_fb;
     dbg_yaw_output = yaw_motor->speed_PID.Output;
-    dbg_yaw_angle = gimba_IMU_data->YawTotalAngle;
+    dbg_yaw_angle = yaw_angle_fb;
+    dbg_yaw_angle_out = yaw_motor->angle_PID.Output; // 角度环输出=速度环的速度参考
     dbg_yaw_current = yaw_motor->measure.torque; // 力矩(N·m),不是电流
     dbg_yaw_stop = yaw_motor->stop_flag;
 

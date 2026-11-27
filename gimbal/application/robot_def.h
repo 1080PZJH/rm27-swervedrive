@@ -50,7 +50,7 @@
 #define MAX_CHASSIS_WZ_RADPS 6.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
 #define CHASSIS_FOLLOW_WZ_KP 2.0f // 跟随模式增益:wz = -K * offset_rad * |offset_rad|
 
-#define GYRO2GIMBAL_DIR_YAW 1   // 陀螺仪数据相较于云台的yaw的方向,1为相同,-1为相反
+#define GYRO2GIMBAL_DIR_YAW -1  // 陀螺仪数据相较于云台的yaw的方向,1为相同,-1为相反(实测反馈符号反向后修正)
 #define GYRO2GIMBAL_DIR_PITCH 1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
 #define GYRO2GIMBAL_DIR_ROLL 1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
 

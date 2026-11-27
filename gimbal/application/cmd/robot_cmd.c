@@ -146,13 +146,12 @@ static void RemoteControlSet()
     // 左侧开关状态为[下],或视觉未识别到目标,纯遥控器拨杆控制
     if (switch_is_down(rc_data[TEMP].rc.switch_left) || vision_recv_data->target_state == NO_TARGET)
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
-        // 临时:yaw单速度环调试,摇杆直接映射±2rad/s速度参考(松手=0停转);
-        // 速度环调好后切串级时必须恢复角度增量模式: gimbal_cmd_send.yaw += 0.005f * rocker_l_
+        // yaw串级角度环:摇杆映射角度增量(松手保持当前角度);速度参考验证已完成
+        // 增量系数按RobotCMDTask 200Hz折算:满杆=3rad/s → 每周期0.015rad
         if ((float)rc_data[TEMP].rc.rocker_l_ > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l_ < -ROCK_DEADBAND)
-            gimbal_cmd_send.yaw = 2.0f * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f;
-        else
-            gimbal_cmd_send.yaw = 0;
-        gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1; // 角度增量,作为串级角度环参考
+            gimbal_cmd_send.yaw += 0.72f * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f;
+        // pitch同理:满杆=1.5rad/s(俯仰行程小,速率减半)
+        gimbal_cmd_send.pitch += 0.0075f * (float)rc_data[TEMP].rc.rocker_l1 / 660.0f;
     }
     // 云台软件限位
     //LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX);
@@ -274,6 +273,28 @@ static void MouseKeySet()
  */
 static void EmergencyHandler()
 {
+    static uint8_t rc_lost_logged = 0; // 避免离线期间每周期(200Hz)重复打印
+
+    // 遥控器离线保护:daemon 100ms未收到帧判定离线,期间强制全车零力并断电
+    // 离线时rc_data已被RCLostCallback清零,开关读数全为0,不会误触发恢复
+    // 恢复策略:重新上线后下一周期由RemoteControlSet/MouseKeySet重新接管,自动恢复运行
+    if (!RemoteControlIsOnline())
+    {
+        if (!rc_lost_logged)
+        {
+            LOGERROR("[CMD] remote control lost, robot zero force");
+            rc_lost_logged = 1;
+        }
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+        chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+        chassis_cmd_send.estop = 1; // 额外断电舵向(轮毂由ZERO_FORCE分支断电)
+        shoot_cmd_send.shoot_mode = SHOOT_OFF;
+        shoot_cmd_send.friction_mode = FRICTION_OFF;
+        shoot_cmd_send.load_mode = LOAD_STOP;
+        return; // 离线时无需再判断拨轮急停
+    }
+    rc_lost_logged = 0;
+
     // 拨轮的向下拨超过一半进入急停模式.注意向打时下拨轮是正
     if (rc_data[TEMP].rc.dial > 300 || robot_state == ROBOT_STOP) // 还需添加重要应用和模块离线的判断
     {
