@@ -7,6 +7,7 @@
 #include "cmsis_os.h"
 
 #include "robot.h"
+#include "gimbal.h"
 #include "ins_task.h"
 #include "motor_task.h"
 #include "referee_task.h"
@@ -83,6 +84,7 @@ __attribute__((noreturn)) void StartMOTORTASK(void const *argument)
     {
         motor_start = DWT_GetTimeline_ms();
         MotorControlTask();
+        GimbalFeedforwardUpdate(); // 1kHz刷新云台前馈(pitch重力+小yaw解耦),依赖DMMotorControl本拍输出,必须在其后调用
         motor_dt = DWT_GetTimeline_ms() - motor_start;
         if (motor_dt > 1)
             LOGERROR("[freeRTOS] MOTOR Task is being DELAY! dt = [%f]", &motor_dt);

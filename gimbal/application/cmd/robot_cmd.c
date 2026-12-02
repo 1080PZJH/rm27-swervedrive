@@ -13,13 +13,10 @@
 #include "bsp_dwt.h"
 #include "bsp_log.h"
 
-// 私有宏,自动将编码器转换成角度值
-#define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
-#define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
+// 私有宏:对齐角由DM4310的position读数(rad)换算成度,与yaw_motor_single_round_angle(0-360°)同量纲
+#define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_RAD * 57.29578f) // 对齐时的角度,0-360,≈25.3°(输出轴)
 
-// pitch软件限位(IMU姿态角,rad),按云台实际机械限位调整,防止角度环打限位
-#define PITCH_ANGLE_MAX (0.80f)
-#define PITCH_ANGLE_MIN (-0.5f)
+// pitch/小yaw软件限位已统一放到robot_def.h(云台机构参数集中管理)
 
 // 遥控器摇杆死区,摇杆输出范围±660,低于该值视为回中(0),避免松手后残留小速度导致云台缓慢漂移
 #define ROCK_DEADBAND (20.0f)
@@ -94,24 +91,14 @@ void RobotCMDInit()
  */
 static void CalcOffsetAngle()
 {
-    // 别名angle提高可读性,不然太长了不好看,虽然基本不会动这个函数
-    static float angle;
-    angle = gimbal_fetch_data.yaw_motor_single_round_angle; // 从云台获取的当前yaw电机单圈角度
-#if YAW_ECD_GREATER_THAN_4096                               // 如果大于180度
-    if (angle > YAW_ALIGN_ANGLE && angle <= 180.0f + YAW_ALIGN_ANGLE)
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    else if (angle > 180.0f + YAW_ALIGN_ANGLE)
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE - 360.0f;
-    else
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-#else // 小于180度
-    if (angle > YAW_ALIGN_ANGLE)
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    else if (angle <= YAW_ALIGN_ANGLE && angle >= YAW_ALIGN_ANGLE - 180.0f)
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    else
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE + 360.0f;
-#endif
+    // DM4310倒装:position增大方向为逆时针,与底盘逆时针为正的约定相同,
+    // 直接求与对齐角的差并折回±180°即可,云台逆时针转时offset为正
+    float diff = (float)gimbal_fetch_data.yaw_motor_single_round_angle - YAW_ALIGN_ANGLE;
+    while (diff > 180.0f)
+        diff -= 360.0f;
+    while (diff < -180.0f)
+        diff += 360.0f;
+    chassis_cmd_send.offset_angle = diff;
 }
 
 /**
@@ -145,16 +132,17 @@ static void RemoteControlSet()
     }
     // 左侧开关状态为[下],或视觉未识别到目标,纯遥控器拨杆控制
     if (switch_is_down(rc_data[TEMP].rc.switch_left) || vision_recv_data->target_state == NO_TARGET)
-    { // 按照摇杆的输出大小进行角度增量,增益系数需调整
-        // yaw串级角度环:摇杆映射角度增量(松手保持当前角度);速度参考验证已完成
-        // 增量系数按RobotCMDTask 200Hz折算:满杆=3rad/s → 每周期0.015rad
+    {
+        // 摇杆速率(rad/s)/200Hz=每周期增量,须与各轴角度环MaxOut匹配
         if ((float)rc_data[TEMP].rc.rocker_l_ > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l_ < -ROCK_DEADBAND)
-            gimbal_cmd_send.yaw += 0.72f * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f;
-        // pitch同理:满杆=1.5rad/s(俯仰行程小,速率减半)
-        gimbal_cmd_send.pitch += 0.0075f * (float)rc_data[TEMP].rc.rocker_l1 / 660.0f;
+            gimbal_cmd_send.yaw_small += (7.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f; // 小yaw:满杆10rad/s,与MaxOut一致;大yaw由偏角归中环自动跟随
+        if ((float)rc_data[TEMP].rc.rocker_l1 > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l1 < -ROCK_DEADBAND)
+            gimbal_cmd_send.pitch += (3.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l1 / 660.0f;      // pitch:满杆3rad/s,与MaxOut一致
     }
+    
     // 云台软件限位
     //LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX);
+    // 小yaw不再做世界系软限位:大yaw偏角归中环会把相对偏角拉回中位,机械行程由偏角环保证
 
     // 底盘参数,单位m/s(满杆=MAX_CHASSIS_V_MPS),目前没有加入小陀螺(调试似乎暂时没有必要)
     chassis_cmd_send.vx = -MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 右摇杆纵向=前进(x轴),满杆3.5m/s
@@ -189,7 +177,7 @@ static void MouseKeySet()
     chassis_cmd_send.vx = rc_data[TEMP].key[KEY_PRESS].w * 300 - rc_data[TEMP].key[KEY_PRESS].s * 300; // 系数待测
     chassis_cmd_send.vy = rc_data[TEMP].key[KEY_PRESS].s * 300 - rc_data[TEMP].key[KEY_PRESS].d * 300;
 
-    gimbal_cmd_send.yaw += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
+    gimbal_cmd_send.yaw_small += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测,大yaw由偏角归中环自动跟随
     gimbal_cmd_send.pitch += (float)rc_data[TEMP].mouse.y / 660 * 10;
 
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_Z] % 3) // Z键设置弹速

@@ -17,18 +17,18 @@
 #include "stdint.h"
 
 /* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义! */
-#define ONE_BOARD // 单板控制整车
-//#define CHASSIS_BOARD //底盘板
+//#define ONE_BOARD // 单板控制整车
+#define CHASSIS_BOARD //底盘板
 //#define GIMBAL_BOARD  //云台板
 
 #define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
 // #define VISION_USE_UART // 使用串口发送视觉数据
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
-// 云台参数
-#define YAW_CHASSIS_ALIGN_ECD 6884  // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
-#define YAW_ECD_GREATER_THAN_4096 0 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
-#define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时编码器值,若对云台有机械改动需要修改
+// 云台参数(大yaw为DM4310,反馈为弧度制position(±12.5rad多圈),单圈角度在云台板归一化到0-360°后经CAN发送)
+#define YAW_BELT_REDUCTION 1.5f                     // 大yaw皮带减速比(云台转1圈电机轴转1.5圈),DM的position/velocity均为电机轴量纲
+#define YAW_CHASSIS_ALIGN_RAD (6.80324f / YAW_BELT_REDUCTION) // 云台指向底盘车头时DM4310的position读数0.6624rad(电机轴)折算到输出轴≈0.4416rad(≈25.3°)
+#define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时的电机编码器值(6020模板保留,当前未使用;pitch实际用IMU反馈,软件限位见云台板PITCH_ANGLE_MAX/MIN)
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 // 发射参数
@@ -160,7 +160,7 @@ typedef struct
 // cmd发布的云台控制数据,由gimbal订阅
 typedef struct
 { // 云台角度控制
-    float yaw;
+    float yaw_big; // 大yaw角度参考(rad),与云台工程字段名保持一致
     float pitch;
     float chassis_rotate_wz;
     float pitch_torque;//DMpitch电机扭矩

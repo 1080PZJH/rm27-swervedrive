@@ -13,9 +13,8 @@
 #include "bsp_dwt.h"
 #include "bsp_log.h"
 
-// 私有宏,自动将编码器转换成角度值
-#define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
-#define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
+// 私有宏:对齐角由DM4310的position读数(rad)换算成度,与yaw_motor_single_round_angle(0-360°)同量纲
+#define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_RAD * 57.29578f) // 对齐时的角度,0-360,≈25.3°(输出轴)
 
 // pitch软件限位(IMU姿态角,rad),按云台实际机械限位调整,防止角度环打限位
 #define PITCH_ANGLE_MAX (0.80f)
@@ -134,28 +133,14 @@ void RobotCMDInit()
  */
 static void CalcOffsetAngle()
 {
-    // TODO 云台零点标定并启用FOLLOW后,删除下面这行,恢复真实offset计算
-    chassis_cmd_send.offset_angle = 0.0f;
-    return;
-
-    // 别名angle提高可读性,不然太长了不好看,虽然基本不会动这个函数
-    static float angle;
-    angle = gimbal_fetch_data.yaw_motor_single_round_angle; // 从云台获取的当前yaw电机单圈角度
-#if YAW_ECD_GREATER_THAN_4096                               // 如果大于180度
-    if (angle > YAW_ALIGN_ANGLE && angle <= 180.0f + YAW_ALIGN_ANGLE)
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    else if (angle > 180.0f + YAW_ALIGN_ANGLE)
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE - 360.0f;
-    else
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-#else // 小于180度
-    if (angle > YAW_ALIGN_ANGLE)
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    else if (angle <= YAW_ALIGN_ANGLE && angle >= YAW_ALIGN_ANGLE - 180.0f)
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    else
-        chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE + 360.0f;
-#endif
+    // DM4310的position增大方向为顺时针,与底盘逆时针为正的约定相反:
+    // 先求与对齐角的差并折回±180°,再取负镜像,云台逆时针转时offset为正
+    float diff = (float)gimbal_fetch_data.yaw_motor_single_round_angle - YAW_ALIGN_ANGLE;
+    while (diff > 180.0f)
+        diff -= 360.0f;
+    while (diff < -180.0f)
+        diff += 360.0f;
+    chassis_cmd_send.offset_angle = -diff;
 }
 
 /**
@@ -191,19 +176,19 @@ static void RemoteControlSet()
     if (switch_is_down(rc_data[TEMP].rc.switch_left) || vision_recv_data->target_state == NO_TARGET)
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
         // 临时:yaw单速度环调试,摇杆直接映射±2rad/s速度参考(松手=0停转);
-        // 速度环调好后切串级时必须恢复角度增量模式: gimbal_cmd_send.yaw += 0.005f * rocker_l_
+        // 速度环调好后切串级时必须恢复角度增量模式: gimbal_cmd_send.yaw_big += 0.005f * rocker_l_
         if ((float)rc_data[TEMP].rc.rocker_l_ > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l_ < -ROCK_DEADBAND)
-            gimbal_cmd_send.yaw = 2.0f * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f;
+            gimbal_cmd_send.yaw_big = 2.0f * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f;
         else
-            gimbal_cmd_send.yaw = 0;
+            gimbal_cmd_send.yaw_big = 0;
         gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1; // 角度增量,作为串级角度环参考
     }
     // 云台软件限位
     //LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX);
 
     // 底盘参数,单位m/s(满杆=MAX_CHASSIS_V_MPS),目前没有加入小陀螺(调试似乎暂时没有必要)
-    chassis_cmd_send.vx =  MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 右摇杆纵向=前进(x轴),满杆3.5m/s
-    chassis_cmd_send.vy = -MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r_ / 660.0f; // 右摇杆水平=平移(y轴,向左为正)
+    chassis_cmd_send.vx = -MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 右摇杆纵向=前进(x轴),满杆3.5m/s
+    chassis_cmd_send.vy =  MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r_ / 660.0f; // 右摇杆水平=平移(y轴,向左为正)
 
     // 发射参数
     // if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],弹舱打开
@@ -236,7 +221,7 @@ static void MouseKeySet()
     chassis_cmd_send.vx = MAX_CHASSIS_V_MPS * (float)(rc_data[TEMP].key[KEY_PRESS].w - rc_data[TEMP].key[KEY_PRESS].s);
     chassis_cmd_send.vy = MAX_CHASSIS_V_MPS * (float)(rc_data[TEMP].key[KEY_PRESS].s - rc_data[TEMP].key[KEY_PRESS].d);
 
-    gimbal_cmd_send.yaw += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
+    gimbal_cmd_send.yaw_big += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
     gimbal_cmd_send.pitch += (float)rc_data[TEMP].mouse.y / 660 * 10;
     // LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX); // 软件限位已禁用
 

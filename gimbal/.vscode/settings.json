@@ -1,5 +1,6 @@
 {
     "cortex-debug.openocdPath": "D:\\MSYS64\\MINGW64\\BIN\\OPENOCD.EXE",
     "cortex-debug.armToolchainPath": "D:\\MSYS64\\MINGW64\\BIN",
-    "makefile.configureOnOpen": false
+    "makefile.configureOnOpen": false,
+    "emberprobe.sampleFrequencyHz": 30
 }

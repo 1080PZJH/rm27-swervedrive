@@ -25,10 +25,10 @@
 #define VISION_USE_UART // 使用串口发送视觉数据
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
-// 云台参数
-#define YAW_CHASSIS_ALIGN_ECD 6884  // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
-#define YAW_ECD_GREATER_THAN_4096 0 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
-#define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时编码器值,若对云台有机械改动需要修改
+// 云台参数(大yaw为DM4310,反馈为弧度制position(±12.5rad多圈),单圈角度在gimbal.c归一化到0-360°)
+#define YAW_BELT_REDUCTION 1.5f                     // 大yaw皮带减速比(云台转1圈电机轴转1.5圈),DM的position/velocity均为电机轴量纲
+#define YAW_CHASSIS_ALIGN_RAD (6.80324f / YAW_BELT_REDUCTION) // 云台指向车头时DM4310的position读数(电机轴,多圈累计).警告:DM多圈计数上电清零,丢失k个电机圈=输出轴k×240°(mod 360°)偏移,1.5减速比下无法被单圈角吸收;必须每次以固定姿态上电(枪管对车头),否则跟随收敛方向会偏±120°/240°.根治方案:输出轴装绝对编码器或双IMU测相对角
+#define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时的电机编码器值(6020模板保留,当前未使用;pitch实际用IMU反馈,软件限位见PITCH_ANGLE_MAX/MIN)
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 // 发射参数
@@ -50,9 +50,19 @@
 #define MAX_CHASSIS_WZ_RADPS 6.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
 #define CHASSIS_FOLLOW_WZ_KP 2.0f // 跟随模式增益:wz = -K * offset_rad * |offset_rad|
 
-#define GYRO2GIMBAL_DIR_YAW -1  // 陀螺仪数据相较于云台的yaw的方向,1为相同,-1为相反(实测反馈符号反向后修正)
-#define GYRO2GIMBAL_DIR_PITCH 1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
-#define GYRO2GIMBAL_DIR_ROLL 1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
+#define GYRO2GIMBAL_DIR_YAW_BIG -1 // 大yaw的陀螺仪方向系数,1为相同,-1为相反(实测反馈符号反向后修正)
+#define GYRO2GIMBAL_DIR_PITCH   -1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
+#define GYRO2GIMBAL_DIR_ROLL     1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
+
+#define GYRO2GIMBAL_DIR_YAW_SMALL 1 // 小yaw的陀螺仪方向系数:若正反馈飞转(枪管持续加速转走)则改为-1,与大yaw独立验证
+
+/* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考恒为0,大yaw跟随小yaw使偏角回中 */
+#define YAW_SMALL_CENTER_ECD   137   // 小yaw处于机械中位时的编码器值(0~8191),摆到中位后按dbg_yaw_small_ecd标定
+#define YAW_BIG_REL2GIMBAL_DIR -1 // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
+
+// pitch软限位(IMU姿态角,rad),按云台实际机械限位调整,防止角度环顶死挡块
+#define PITCH_ANGLE_MAX (0.80f)
+#define PITCH_ANGLE_MIN (-0.5f)
 
 // 检查是否出现主控板定义冲突,只允许一个开发板定义存在,否则编译会自动报错
 #if (defined(ONE_BOARD) && defined(CHASSIS_BOARD)) || \
@@ -160,8 +170,8 @@ typedef struct
 // cmd发布的云台控制数据,由gimbal订阅
 typedef struct
 { // 云台角度控制
-    float yaw;
     float pitch;
+    float yaw_small;    // 小yaw角度参考(rad),IMU世界系角度闭环;大yaw由偏角归中环自行跟随,无参考
     float chassis_rotate_wz;
     float pitch_torque; // DMpitch电机扭矩
 

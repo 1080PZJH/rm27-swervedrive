@@ -90,8 +90,8 @@ DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config)
     DMMotorEnable(motor);
     DMMotorSetMode(DM_CMD_MOTOR_MODE, motor);
     DWT_Delay(0.1);
-    DMMotorCaliEncoder(motor);
-    DWT_Delay(0.1);
+    // 不在上电时自动校零:DM_CMD_ZERO_POSITION会把当前位置持久化为零点,导致position每次上电=0、
+    // 绝对单圈角丢失(底盘跟随的offset标定失效)。需要重新校零时用DM调试助手在机械零位手动触发
     dm_motor_instance[idx++] = motor;
     return motor;
 }
