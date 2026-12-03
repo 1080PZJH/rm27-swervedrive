@@ -12,12 +12,11 @@
 #define PITCH_GRAVITY_FF_K (0.6f)
 
 static attitude_t *gimba_IMU_data; // 云台IMU数据
-static DMMotorInstance *yaw_big_motor, *pitch_motor, *fold_motor;
+static DMMotorInstance *yaw_big_motor, *pitch_motor;
 static DJIMotorInstance *yaw_small_motor;        // 小yaw(GM6020,FDCAN2 ID4),大小yaw协同的内环
 static float yaw_small_angle_fb, yaw_small_gyro_fb;  // 小yaw专用IMU反馈缓冲:rad量纲,GYRO2GIMBAL_DIR_YAW_SMALL方向系数生效于此(与大yaw缓冲独立,符号各自验证)
 static float yaw_big_rel_angle_fb; // 大yaw归中环角度反馈:小yaw编码器相对偏角(rad),0=小yaw机械中位
 static float yaw_small_ff;         // 大yaw力矩前馈到小yaw输出的电压指令,叠加在小yaw速度环之后
-static float fold_ref = 0; // fold角度参考(rad),双板结构体中无此字段,本地保持,后续过洞模式在此接入
 
 static Publisher_t *gimbal_pub;                   // 云台应用消息发布者(云台反馈给cmd)
 static Subscriber_t *gimbal_sub;                  // cmd控制消息订阅者
@@ -197,45 +196,10 @@ void GimbalInit()
         },
         .motor_type = DM4310,
     };
-    
-    Motor_Init_Config_s fold_config = {
-        .can_init_config = {
-            .can_handle = &hcan2,
-            .tx_id = 2,
-            .rx_id = 2,
-        },
-        .controller_param_init_config = {
-            .angle_PID = {
-                .Kp = 0, // 角度环输出为速度参考(rad/s)
-                .Ki = 0,
-                .Kd = 0,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 100,
-                .MaxOut = 3, // 速度参考限幅(rad/s)
-            },
-            .speed_PID = {
-                .Kp = 0,
-                .Ki = 0,
-                .Kd = 0,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 5,
-                .MaxOut = 3, // 力矩限幅(N·m),DM4310最大10
-            },
-        },
-        .controller_setting_init_config = {
-            .angle_feedback_source = MOTOR_FEED,
-            .speed_feedback_source = MOTOR_FEED,
-            .outer_loop_type = ANGLE_LOOP,
-            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
-            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
-        },
-        .motor_type = DM4310,
-    };
 
     yaw_small_motor = DJIMotorInit(&yaw_small_motor_config);
     yaw_big_motor = DMMotorInit(&yaw_config);
     pitch_motor = DMMotorInit(&pitch_config);
-    fold_motor = DMMotorInit(&fold_config);
 
     // PID参数镜像读入初值,此后以镜像为准(GimbalTask每周期写回电机实例)
     dbg_pitch_speed_kp = pitch_motor->speed_PID.Kp;
@@ -286,29 +250,24 @@ void GimbalTask()
         case GIMBAL_ZERO_FORCE:
             DMMotorStop(yaw_big_motor);
             DMMotorStop(pitch_motor);
-            DMMotorStop(fold_motor);
             DJIMotorStop(yaw_small_motor);
             break;
         // 使用陀螺仪的反馈,底盘根据yaw电机的offset跟随云台或视觉模式采用
         case GIMBAL_GYRO_MODE: // 后续只保留此模式
             DMMotorEnable(yaw_big_motor);
             DMMotorEnable(pitch_motor);
-            DMMotorEnable(fold_motor);
             DJIMotorEnable(yaw_small_motor);
             DMMotorSetRef(yaw_big_motor, 0.0f); // 大yaw归中环参考固定0(角度反馈为小yaw相对偏角)
             DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // pitch角度参考(rad),robot_cmd中做角度增量和软件限位
-            DMMotorSetRef(fold_motor, fold_ref); // fold角度参考(rad),本地变量保持,过洞模式时修改fold_ref实现折叠
             DJIMotorSetRef(yaw_small_motor, gimbal_cmd_recv.yaw_small); // 小yaw角度参考(rad),robot_cmd中摇杆角度增量,松手保持当前指向
             break;
         // 云台自由模式,使用编码器反馈,底盘和云台分离,仅云台旋转,一般用于调整云台姿态(英雄吊射等)/能量机关
         case GIMBAL_FREE_MODE: // 后续删除,或加入云台追地盘的跟随模式(响应速度更快)
             DMMotorEnable(yaw_big_motor);
             DMMotorEnable(pitch_motor);
-            DMMotorEnable(fold_motor);
             DJIMotorEnable(yaw_small_motor);
             DMMotorSetRef(yaw_big_motor, 0.0f); // 大yaw归中环参考固定0
-            DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // pitch角度参考(rad),robot_cmd中做角度增量和软件限位    
-            DMMotorSetRef(fold_motor, fold_ref); // fold角度参考(rad),本地变量保持,过洞模式时修改fold_ref实现折叠
+            DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // pitch角度参考(rad),robot_cmd中做角度增量和软件限位
             DJIMotorSetRef(yaw_small_motor, gimbal_cmd_recv.yaw_small); // 小yaw角度参考(rad),robot_cmd中摇杆角度增量,松手保持当前指向
             break;
         default:

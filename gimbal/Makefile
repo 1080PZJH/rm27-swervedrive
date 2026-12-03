@@ -144,6 +144,7 @@ modules/alarm/buzzer.c \
 application/gimbal/gimbal.c \
 application/chassis/chassis.c \
 application/shoot/shoot.c \
+application/fold/fold.c \
 application/cmd/robot_cmd.c \
 application/robot.c \
 Core/Src/i2c.c
@@ -224,6 +225,7 @@ C_INCLUDES =  \
 -IDrivers/CMSIS/Include \
 -Iapplication/chassis \
 -Iapplication/shoot \
+-Iapplication/fold \
 -Iapplication/gimbal \
 -Iapplication/cmd \
 -Iapplication \

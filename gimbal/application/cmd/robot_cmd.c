@@ -7,6 +7,7 @@
 #include "master_process.h"
 #include "message_center.h"
 #include "general_def.h"
+#include <math.h> // fabsf,折叠方向判断用
 #include "dji_motor.h"
 #include "bmi088.h"
 // bsp
@@ -48,6 +49,11 @@ static Subscriber_t *shoot_feed_sub;         // 发射反馈信息订阅者
 static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
 static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
 
+static Publisher_t *fold_cmd_pub;      // 折叠控制消息发布者
+static Subscriber_t *fold_feed_sub;    // 折叠反馈信息订阅者
+static Fold_Ctrl_Cmd_s fold_cmd_send;  // 传递给折叠机构的控制信息
+static Fold_Upload_Data_s fold_fetch_data; // 从折叠机构获取的反馈信息(运动中标志)
+
 static Robot_Status_e robot_state; // 机器人整体工作状态
 
 BMI088Instance *bmi088_test; // 云台IMU
@@ -61,6 +67,8 @@ void RobotCMDInit()
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
     shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
+    fold_cmd_pub = PubRegister("fold_cmd", sizeof(Fold_Ctrl_Cmd_s));
+    fold_feed_sub = SubRegister("fold_feed", sizeof(Fold_Upload_Data_s));
 
 #ifdef ONE_BOARD // 双板兼容
     chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
@@ -80,6 +88,9 @@ void RobotCMDInit()
 #endif // GIMBAL_BOARD
     gimbal_cmd_send.pitch = 0;
     gimbal_cmd_send.pitch_torque = 0; // DM pitch电机扭矩,默认不叠加
+    fold_cmd_send.fold_mode = FOLD_OFF; // 上电默认零力停机,拨左开关[上]才展开/折叠,不自动动作;
+                                        // 目标角由fold.c上电首帧按锚点动态标定,任意姿态上电均可正确判向;
+                                        // 注意:上电零力期间机构可能因重力/pitch反作用矩下垂,建议展开位(有机械限位)上电
 
     robot_state = ROBOT_READY; // 启动时机器人进入工作模式,后续加入所有应用初始化完成之后再进入
 }
@@ -215,6 +226,15 @@ static void MouseKeySet()
         shoot_cmd_send.lid_mode = LID_CLOSE;
         break;
     }
+    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_V] % 2) // V键切换折叠机构展开/折叠
+    {
+    case 0:
+        fold_cmd_send.fold_mode = FOLD_UP;
+        break;
+    default:
+        fold_cmd_send.fold_mode = FOLD_DOWN;
+        break;
+    }
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_F] % 2) // F键开关摩擦轮
     {
     case 0:
@@ -278,6 +298,7 @@ static void EmergencyHandler()
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
+        fold_cmd_send.fold_mode = FOLD_OFF;
         return; // 离线时无需再判断拨轮急停
     }
     rc_lost_logged = 0;
@@ -292,6 +313,7 @@ static void EmergencyHandler()
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
+        fold_cmd_send.fold_mode = FOLD_OFF;
         LOGERROR("[CMD] emergency stop!");
     }
     // 遥控器右侧开关为[上],恢复正常运行
@@ -326,16 +348,45 @@ void RobotCMDTask()
 #endif // GIMBAL_BOARD
     SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
     SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
+    SubGetMessage(fold_feed_sub, &fold_fetch_data);
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     CalcOffsetAngle();
+    // 遥控器左侧开关[上]边沿检测(独立于模式分发,每周期执行):每次拨到[上]翻转一次折叠状态(FOLD_UP<->FOLD_DOWN)
+    // 上电首周期仅记录开关状态不触发切换:防止遥控器开关恰好停在[上]档位时,上电即自动展开
+    static uint8_t switch_left_was_up = 0;
+    static uint8_t switch_left_first_cycle = 1;
+    uint8_t switch_left_is_up = switch_is_up(rc_data[TEMP].rc.switch_left); // 采样本周期开关档位
+    if (switch_left_first_cycle)
+    {
+        // 上电首周期:只把"上一拍状态"初始化为当前档位并退出,不做切换.
+        // 若不判断,开关恰好停在[上]档位上电时,首拍was_up=0会被误判为上升沿,上电即自动展开
+        switch_left_was_up = switch_left_is_up;
+        switch_left_first_cycle = 0;
+    }
+    else if (switch_left_is_up && !switch_left_was_up) // 上升沿:本拍[上]且上一拍非[上],仅此一拍成立,开关停在[上]不会连续翻转
+    {
+        // 方向由电机当前position决定,与上电姿态/历史切换次数无关:离哪个目标近就向另一个目标运动
+        // 两个目标角由fold.c上电首帧动态标定(锚点随上电位姿平移约一圈,不能写死),经fold_feed回传
+        float fold_pos = fold_fetch_data.fold_angle;
+        float dist_up   = fabsf(fold_pos - fold_fetch_data.fold_up_ref);
+        float dist_down = fabsf(fold_pos - fold_fetch_data.fold_down_ref);
+        fold_cmd_send.fold_mode = (dist_up < dist_down) ? FOLD_DOWN : FOLD_UP;
+    }
+    switch_left_was_up = switch_left_is_up; // 无条件更新上一拍状态,开关拨回[下]/[中]后才能再次触发边沿
+
     // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
     if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
         RemoteControlSet();
-    else if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[上],键盘控制
+    else if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[中],键鼠控制(原[上]档位改作折叠切换)
         MouseKeySet();
 
     PitchSoftLimit(); // pitch软限位,遥控器/键鼠两条路径统一覆盖
+
+    // 折叠/展开过程中强制pitch参考为水平并屏蔽打杆:闭环帧ref=0对应IMU Pitch=0°(水平),
+    // pitch为IMU世界系闭环,参考恒0即可让pitch电机自动补偿fold电机转动,保持云台水平
+    if (fold_fetch_data.fold_in_progress)
+        gimbal_cmd_send.pitch = 0.0f;
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 
@@ -352,5 +403,6 @@ void RobotCMDTask()
 #endif // GIMBAL_BOARD
     PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);
+    PubPushMessage(fold_cmd_pub, (void *)&fold_cmd_send);
     VisionSend();
 }

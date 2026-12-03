@@ -16,6 +16,7 @@
 #if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
 #include "gimbal.h"
 #include "shoot.h"
+#include "fold.h"
 #include "robot_cmd.h"
 #endif
 
@@ -33,6 +34,7 @@ void RobotInit()
     RobotCMDInit();
     GimbalInit();
     ShootInit();
+    FoldInit();
 #endif
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
@@ -51,6 +53,7 @@ void RobotTask()
     RobotCMDTask();
     GimbalTask();
     ShootTask();
+    FoldTask();
 #endif
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
