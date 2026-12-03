@@ -8,6 +8,9 @@
 #include "bmi088.h"
 #include <math.h>
 
+// pitch重力前馈增益(N·m):前馈力矩=k*cos(IMU Pitch),k≈枪管水平时的重力保持力矩,EmberProbe在线标定
+#define PITCH_GRAVITY_FF_K (0.6f)
+
 static attitude_t *gimba_IMU_data; // 云台IMU数据
 static DMMotorInstance *yaw_big_motor, *pitch_motor, *fold_motor;
 static DJIMotorInstance *yaw_small_motor;        // 小yaw(GM6020,FDCAN2 ID4),大小yaw协同的内环
@@ -32,7 +35,7 @@ static float yaw_big_angle_fb, pitch_angle_fb; // 角度反馈(YawTotalAngle/Pit
 
 // EmberProbe调试镜像变量:堆指针(pitch_motor/gimba_IMU_data)无法被采样工具解引用,
 // 在任务中把关键字段镜像到这些static变量上供监视采样
-static volatile float dbg_pitch_ref;       // 速度环参考值
+static volatile float dbg_pitch_ref;       // pitch角度环参考值(已换算为IMU原始角度制°,与dbg_pitch_angle同量纲可直接叠加)
 static volatile float dbg_pitch_gyro;      // IMU Gyro[0] 速度反馈
 static volatile float dbg_pitch_output;    // 速度环PID输出(力矩指令)
 static volatile float dbg_pitch_torque;    // 电机实际力矩反馈
@@ -48,6 +51,7 @@ static volatile float dbg_pitch_speed_maxout, dbg_pitch_speed_ilim;             
 static volatile float dbg_pitch_angle_kp, dbg_pitch_angle_ki, dbg_pitch_angle_kd; // pitch角度环PID增益
 static volatile float dbg_pitch_angle_maxout, dbg_pitch_angle_ilim;               // pitch角度环输出限幅/积分限幅
 static volatile float dbg_pitch_gravity_ff_k; // pitch重力前馈增益(N·m),在线可调,静止时调到dbg_pitch_output均值≈0
+static volatile float dbg_pitch_gravity_ff;   // pitch重力前馈实际输出力矩(N·m),=k*cos(IMU Pitch),叠加在速度环输出之后(不经过speed_PID.Output)
 static volatile float dbg_pitch_angle_err;    // pitch角度环误差(rad)
 static volatile float dbg_pitch_angle_out;    // pitch角度环输出(=速度环参考,rad/s)
 
@@ -85,7 +89,7 @@ void GimbalInit()
     gimba_IMU_data = INS_Init(); // IMU先初始化,获取姿态数据指针赋给yaw电机的其他数据来源
     Motor_Init_Config_s yaw_small_motor_config = {
         .can_init_config = {
-            .can_handle = &hcan2, // FDCAN2
+            .can_handle = &hcan3, // FDCAN3
             .tx_id = 1,
         },
         .controller_param_init_config = {
@@ -98,7 +102,7 @@ void GimbalInit()
                 .MaxOut = 10, 
             },
             .speed_PID = {
-                .Kp = 770, //770  // 电压/(rad/s),保守起步(约编码器版28%增益),手掰调到阻尼均匀无啸叫后收紧
+                .Kp = 0, //770  // 电压/(rad/s),保守起步(约编码器版28%增益),手掰调到阻尼均匀无啸叫后收紧
                 .Ki = 0,
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
@@ -136,7 +140,7 @@ void GimbalInit()
                 .MaxOut = 15, // 速度参考限幅(rad/s)
             },
             .speed_PID = {
-                .Kp = 1.2f,
+                .Kp = 0,//1.2ff
                 .Ki = 0,
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
@@ -158,21 +162,21 @@ void GimbalInit()
     
     Motor_Init_Config_s pitch_config = {
         .can_init_config = {
-            .can_handle = &hcan3,
-            .tx_id = 2,
-            .rx_id = 2,
+            .can_handle = &hcan2,
+            .tx_id = 3,
+            .rx_id = 3,
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 0, // 角度环输出为速度参考(rad/s);原0.07按"度误差"整定,反馈改rad后×57.3等效
-                .Ki = 0, // 同Kp:原0.005×57.3
-                .Kd = 0, // 同Kp:原0.0005×57.3
+                .Kp = 28.0f, 
+                .Ki = 0, 
+                .Kd = 0, 
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 100,
                 .MaxOut = 3, // 限制速度参考幅值(rad/s),与速度环能力匹配
             },
             .speed_PID = {
-                .Kp = 0,  
+                .Kp = 2.0f,  
                 .Ki = 0, 
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
@@ -189,16 +193,16 @@ void GimbalInit()
             .outer_loop_type = ANGLE_LOOP,        // 最外层为角度环(串级:角度环→速度环→力矩)
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP, // 角度环+速度环双环串级,由MCU端PID计算后输出力矩
             .feedforward_flag = SPEED_FEEDFORWARD, // 启用速度(力矩)前馈通道
-            .motor_reverse_flag = MOTOR_DIRECTION_REVERSE, // 实测正力矩使Gyro[0]反向,闭环正反馈,输出整体取反修正方向
+            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL, // 实测正力矩使Gyro[0]反向,闭环正反馈,输出整体取反修正方向
         },
         .motor_type = DM4310,
     };
     
     Motor_Init_Config_s fold_config = {
         .can_init_config = {
-            .can_handle = &hcan3,
-            .tx_id = 3,
-            .rx_id = 3,
+            .can_handle = &hcan2,
+            .tx_id = 2,
+            .rx_id = 2,
         },
         .controller_param_init_config = {
             .angle_PID = {
@@ -244,7 +248,7 @@ void GimbalInit()
     dbg_pitch_angle_kd = pitch_motor->angle_PID.Kd;
     dbg_pitch_angle_maxout = pitch_motor->angle_PID.MaxOut;
     dbg_pitch_angle_ilim = pitch_motor->angle_PID.IntegralLimit;
-    dbg_pitch_gravity_ff_k = 0.15f; // 重力前馈增益初值,上电后用EmberProbe在线标定
+    dbg_pitch_gravity_ff_k = PITCH_GRAVITY_FF_K; // 重力前馈增益初值(robot_def.h),上电后仍可用EmberProbe在线微调
 
     // yaw参数镜像读入初值(同pitch机制,此后以镜像为准)
     dbg_yaw_big_speed_kp = yaw_big_motor->speed_PID.Kp;
@@ -348,7 +352,7 @@ void GimbalTask()
     gimbal_feedback_data.yaw_motor_single_round_angle = (uint16_t)yaw_deg;
 
     // 更新调试镜像变量
-    dbg_pitch_ref = pitch_motor->pid_ref;
+    dbg_pitch_ref = -pitch_motor->pid_ref / 0.0174532925f; // 换算帧rad→IMU原始角度制(°),与dbg_pitch_angle同帧同量纲,便于波形对比
     dbg_pitch_gyro = pitch_gyro_fb;
     dbg_pitch_output = pitch_motor->speed_PID.Output;
     dbg_pitch_torque = pitch_motor->measure.torque;
@@ -419,7 +423,8 @@ void GimbalTask()
  *    两者均在下一拍电机控制中读取使用,陈旧度1ms封顶 */
 void GimbalFeedforwardUpdate()
 {
-    pitch_gravity_ff = dbg_pitch_gravity_ff_k * cosf(gimba_IMU_data->Pitch);
+    pitch_gravity_ff = dbg_pitch_gravity_ff_k * cosf(gimba_IMU_data->Pitch * 0.0174532925f); // Pitch为度,转弧度后取cos
+    dbg_pitch_gravity_ff = pitch_gravity_ff; // 镜像供EmberProbe观察实际前馈力矩
     yaw_small_ff = -dbg_yaw_big_ff_k * yaw_big_motor->speed_PID.Output;
     dbg_yaw_big_ff = yaw_small_ff;
 }

@@ -60,9 +60,10 @@
 #define YAW_SMALL_CENTER_ECD   137   // 小yaw处于机械中位时的编码器值(0~8191),摆到中位后按dbg_yaw_small_ecd标定
 #define YAW_BIG_REL2GIMBAL_DIR -1 // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
 
-// pitch软限位(IMU姿态角,rad),按云台实际机械限位调整,防止角度环顶死挡块
-#define PITCH_ANGLE_MAX (0.80f)
-#define PITCH_ANGLE_MIN (-0.5f)
+// pitch软限位(IMU原始Pitch,度,dbg_pitch_angle直接可读,跨上电有效):raw窗口[PITCH_RAW_MIN,PITCH_RAW_MAX],
+// 代码内取反到闭环帧(ref=-raw);实测方向:下挡块raw为正,上挡块为负
+#define PITCH_RAW_MIN (-30.2f) // 上方向有机械挡块(raw≈-32.2),留2°余量
+#define PITCH_RAW_MAX (9.2f)   // 下方向无机械挡块,9.2为期望的软件限位值(防止枪管下压过低)
 
 // 检查是否出现主控板定义冲突,只允许一个开发板定义存在,否则编译会自动报错
 #if (defined(ONE_BOARD) && defined(CHASSIS_BOARD)) || \

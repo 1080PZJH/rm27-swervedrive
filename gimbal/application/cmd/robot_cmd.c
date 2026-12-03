@@ -140,8 +140,7 @@ static void RemoteControlSet()
             gimbal_cmd_send.pitch += (3.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l1 / 660.0f;      // pitch:满杆3rad/s,与MaxOut一致
     }
     
-    // 云台软件限位
-    //LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX);
+    // 云台软件限位已移至RobotCMDTask:用pitch电机position反馈做超限判断(遥控器/键鼠两条路径统一覆盖)
     // 小yaw不再做世界系软限位:大yaw偏角归中环会把相对偏角拉回中位,机械行程由偏角环保证
 
     // 底盘参数,单位m/s(满杆=MAX_CHASSIS_V_MPS),目前没有加入小陀螺(调试似乎暂时没有必要)
@@ -305,6 +304,15 @@ static void EmergencyHandler()
     }
 }
 
+/**
+ * @brief pitch软件限位:阈值用IMU原始Pitch(dbg_pitch_angle,度)标定,ref在闭环帧(=-raw),
+ *        故raw窗口取反即为ref窗口;参考被刚度钳位,过限时角度环产生回推力矩,反向打杆立即恢复
+ */
+static void PitchSoftLimit()
+{
+    LIMIT_MIN_MAX(gimbal_cmd_send.pitch, -PITCH_RAW_MAX * 0.0174532925f, -PITCH_RAW_MIN * 0.0174532925f);
+}
+
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
 void RobotCMDTask()
 {
@@ -326,6 +334,8 @@ void RobotCMDTask()
         RemoteControlSet();
     else if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[上],键盘控制
         MouseKeySet();
+
+    PitchSoftLimit(); // pitch软限位,遥控器/键鼠两条路径统一覆盖
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 
