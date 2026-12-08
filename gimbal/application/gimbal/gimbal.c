@@ -11,11 +11,17 @@
 // pitch重力前馈增益(N·m):前馈力矩=k*cos(IMU Pitch),k≈枪管水平时的重力保持力矩,EmberProbe在线标定
 #define PITCH_GRAVITY_FF_K (0.6f)
 
+// 小yaw解耦前馈增益(电压/N·m):大yaw期望力矩×k叠加到小yaw电压输出,抵消大yaw加速时对枪管的耦合拖拽,
+// 符号含在k中(先0起调,抓τ与小yaw速度环输出的相关性定符号:补偿分量与τ同向k取正,反向取负),再从小到大整定幅值
+#define YAW_SMALL_COUPLE_FF_K (0.0f)
+
 static attitude_t *gimba_IMU_data; // 云台IMU数据
 static DMMotorInstance *yaw_big_motor, *pitch_motor;
 static DJIMotorInstance *yaw_small_motor;        // 小yaw(GM6020,FDCAN2 ID4),大小yaw协同的内环
 static float yaw_small_angle_fb, yaw_small_gyro_fb;  // 小yaw专用IMU反馈缓冲:rad量纲,GYRO2GIMBAL_DIR_YAW_SMALL方向系数生效于此(与大yaw缓冲独立,符号各自验证)
 static float yaw_big_rel_angle_fb; // 大yaw归中环角度反馈:小yaw编码器相对偏角(rad),0=小yaw机械中位
+static float yaw_big_center_ref;       // 大yaw角度环参考(rad,目标偏角):由参考生成PID根据偏角给出,替代原硬死区
+static PIDInstance yaw_big_center_pid; // 大yaw参考生成PID:Err=偏角,ref=Kp×偏角(弱归中弹簧),限幅=允许偏角范围
 static float yaw_small_ff;         // 大yaw力矩前馈到小yaw输出的电压指令,叠加在小yaw速度环之后
 
 static Publisher_t *gimbal_pub;                   // 云台应用消息发布者(云台反馈给cmd)
@@ -70,6 +76,9 @@ static volatile Motor_Working_Type_e dbg_yaw_big_stop; // 使能状态
 static volatile float dbg_yaw_big_speed_kp, dbg_yaw_big_speed_ki, dbg_yaw_big_speed_kd; // yaw速度环增益
 static volatile float dbg_yaw_big_angle_kp, dbg_yaw_big_angle_ki, dbg_yaw_big_angle_kd; // yaw角度环增益(串级启用后用)
 static volatile float dbg_yaw_big_angle_maxout; // yaw角度环输出限幅(速度参考rad/s)
+static volatile float dbg_yaw_big_center_ref;    // 大yaw参考生成PID输出(目标偏角,rad)
+static volatile float dbg_yaw_big_center_kp;     // 参考生成系数(1=完全放任,0=硬追0)
+static volatile float dbg_yaw_big_center_maxout; // 参考限幅(=允许偏角范围rad)
 
 // 小yaw调试镜像(GM6020,IMU反馈,rad量纲,输出为电压指令)
 static volatile float dbg_yaw_small_ref;       // 角度环参考
@@ -101,7 +110,7 @@ void GimbalInit()
                 .MaxOut = 10, 
             },
             .speed_PID = {
-                .Kp = 0, //770  // 电压/(rad/s),保守起步(约编码器版28%增益),手掰调到阻尼均匀无啸叫后收紧
+                .Kp = 770, //770  // 电压/(rad/s),保守起步(约编码器版28%增益),手掰调到阻尼均匀无啸叫后收紧
                 .Ki = 0,
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
@@ -131,22 +140,22 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 12.0f, // 角度环输出为速度参考(rad/s);原0.6按"度误差"整定,反馈改rad后×57.3等效(物理行为不变)
+                .Kp = 23.0f, // 角度环输出为速度参考(rad/s);原0.6按"度误差"整定,反馈改rad后×57.3等效(物理行为不变)
                 .Ki = 0,
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 1,
-                .MaxOut = 15, // 速度参考限幅(rad/s)
+                .MaxOut = 20, // 速度参考限幅(rad/s)
             },
             .speed_PID = {
-                .Kp = 0,//1.2ff
+                .Kp = 1.2f,//1.2ff
                 .Ki = 0,
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 5,
-                .MaxOut = 3, // 力矩限幅(N·m),DM4310最大10
+                .MaxOut = 5, // 力矩限幅(N·m),DM4310最大10
             },
-            .other_angle_feedback_ptr = &yaw_big_rel_angle_fb, // 归中环:反馈=小yaw编码器相对偏角,参考恒为0
+            .other_angle_feedback_ptr = &yaw_big_rel_angle_fb, // 归中环:反馈=小yaw编码器相对偏角,参考=参考生成PID输出(见GimbalTask)
         },
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
@@ -222,7 +231,21 @@ void GimbalInit()
     dbg_yaw_big_angle_ki = yaw_big_motor->angle_PID.Ki;
     dbg_yaw_big_angle_kd = yaw_big_motor->angle_PID.Kd;
     dbg_yaw_big_angle_maxout = yaw_big_motor->angle_PID.MaxOut;
-    dbg_yaw_big_ff_k = 2000.0f; // 力矩前馈系数初值0,归中环稳定后再从小到大整定
+    dbg_yaw_big_ff_k = YAW_SMALL_COUPLE_FF_K; // 符号与幅值均含在宏中,0起调,上电后仍可EmberProbe在线微调
+
+    // 大yaw参考生成PID:Err=偏角,输出=Kp×偏角,Kp<1为弱归中弹簧,输出限幅=允许偏角范围(超范围强拉回边界)
+    PID_Init_Config_s yaw_big_center_config = {
+        .Kp = YAW_BIG_CENTER_KP,
+        .Ki = 0,
+        .Kd = 0,
+        .MaxOut = YAW_BIG_CENTER_RANGE,
+        .DeadBand = 0,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit,
+        .IntegralLimit = 0,
+    };
+    PIDInit(&yaw_big_center_pid, &yaw_big_center_config);
+    dbg_yaw_big_center_kp = yaw_big_center_pid.Kp;
+    dbg_yaw_big_center_maxout = yaw_big_center_pid.MaxOut;
 
     // 小yaw参数镜像读入初值(同yaw机制,DJI电机PID嵌套在motor_controller下)
     dbg_yaw_small_speed_kp = yaw_small_motor->motor_controller.speed_PID.Kp;
@@ -233,6 +256,19 @@ void GimbalInit()
 
     gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     gimbal_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
+}
+
+/**
+ * @brief 大yaw偏角归中环:由小yaw编码器相对偏角生成大yaw角度参考并下发
+ *        替代原硬死区:measure传0使Err=偏角,输出ref=Kp×偏角(符号帧与反馈一致);
+ *        角度环误差=ref-偏角=(Kp-1)×偏角:偏角小时弱弹簧(1-Kp)缓拉,偏角使ref触到±MaxOut后强拉回边界(=允许偏角范围);
+ *        Kp=1完全放任(ref=偏角,误差恒0),Kp=0硬追0;仅使能模式下发,停止模式不出力
+ */
+static void YawBigCenterUpdate()
+{
+    yaw_big_center_ref = PIDCalculate(&yaw_big_center_pid, 0.0f, yaw_big_rel_angle_fb);
+    if (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE)
+        DMMotorSetRef(yaw_big_motor, yaw_big_center_ref);
 }
 
 /* 机器人云台控制核心任务,后续考虑只保留IMU控制,不再需要电机的反馈 */
@@ -257,7 +293,6 @@ void GimbalTask()
             DMMotorEnable(yaw_big_motor);
             DMMotorEnable(pitch_motor);
             DJIMotorEnable(yaw_small_motor);
-            DMMotorSetRef(yaw_big_motor, 0.0f); // 大yaw归中环参考固定0(角度反馈为小yaw相对偏角)
             DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // pitch角度参考(rad),robot_cmd中做角度增量和软件限位
             DJIMotorSetRef(yaw_small_motor, gimbal_cmd_recv.yaw_small); // 小yaw角度参考(rad),robot_cmd中摇杆角度增量,松手保持当前指向
             break;
@@ -266,7 +301,6 @@ void GimbalTask()
             DMMotorEnable(yaw_big_motor);
             DMMotorEnable(pitch_motor);
             DJIMotorEnable(yaw_small_motor);
-            DMMotorSetRef(yaw_big_motor, 0.0f); // 大yaw归中环参考固定0
             DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // pitch角度参考(rad),robot_cmd中做角度增量和软件限位
             DJIMotorSetRef(yaw_small_motor, gimbal_cmd_recv.yaw_small); // 小yaw角度参考(rad),robot_cmd中摇杆角度增量,松手保持当前指向
             break;
@@ -274,9 +308,6 @@ void GimbalTask()
             break;  
     }
 
-    // 在合适的地方添加pitch重力补偿前馈力矩
-    // 根据IMU姿态/pitch电机角度反馈计算出当前配重下的重力矩
-    // ...
 
     // 设置反馈数据,主要是imu和yaw的ecd
     // 先更新带方向系数的IMU反馈缓冲,电机闭环与dbg镜像统一读缓冲
@@ -287,13 +318,17 @@ void GimbalTask()
     pitch_angle_fb = GYRO2GIMBAL_DIR_PITCH * gimba_IMU_data->Pitch * 0.0174532925f;       // 度→rad
     yaw_small_angle_fb = GYRO2GIMBAL_DIR_YAW_SMALL * gimba_IMU_data->YawTotalAngle * 0.0174532925f; // 度→rad,与ref同量纲
     yaw_small_gyro_fb  = GYRO2GIMBAL_DIR_YAW_SMALL * gimba_IMU_data->Gyro[2]; // 已是rad/s
+    
     // 大yaw归中环反馈:小yaw编码器相对大yaw的偏角,折算成rad并按±180°展开(0=机械中位)
     int32_t yaw_small_rel_ecd = (int32_t)yaw_small_motor->measure.ecd - YAW_SMALL_CENTER_ECD;
     if (yaw_small_rel_ecd > 4096)
         yaw_small_rel_ecd -= 8192;
     else if (yaw_small_rel_ecd < -4096)
         yaw_small_rel_ecd += 8192;
-    yaw_big_rel_angle_fb = YAW_BIG_REL2GIMBAL_DIR * (float)yaw_small_rel_ecd * ECD_ANGLE_COEF_DJI * 0.0174532925f;
+    float yaw_big_rel_rad = YAW_BIG_REL2GIMBAL_DIR * (float)yaw_small_rel_ecd * ECD_ANGLE_COEF_DJI * 0.0174532925f;
+    yaw_big_rel_angle_fb = yaw_big_rel_rad;
+    // 大yaw归中环:生成参考并下发(详见YawBigCenterUpdate注释)
+    YawBigCenterUpdate();
     gimbal_feedback_data.gimbal_imu_data = *gimba_IMU_data;
     // DM反馈为电机轴弧度(±12.5rad的PMAX窗口,皮带减速比YAW_BELT_REDUCTION),折算到输出轴后转0~360°供底盘跟随;
     // position到达PMAX边界会回绕(±25rad跳变),先累加展开成连续角,否则小陀螺时单圈角每次回绕跳变125°导致跟随抖动
@@ -323,15 +358,16 @@ void GimbalTask()
     dbg_pitch_angle_out = pitch_motor->angle_PID.Output;
 
     // yaw调试镜像更新
-    dbg_yaw_big_ref = yaw_big_motor->pid_ref; // 归中环参考恒为0
+    dbg_yaw_big_ref = yaw_big_motor->pid_ref; // 参考生成PID输出(目标偏角,不再是恒0)
     dbg_yaw_big_gyro = yaw_big_gyro_fb;
     dbg_yaw_big_output = yaw_big_motor->speed_PID.Output;
     dbg_yaw_big_angle = yaw_big_angle_fb;
-    dbg_yaw_big_rel_angle = yaw_big_rel_angle_fb;
+    dbg_yaw_big_rel_angle = yaw_big_rel_angle_fb; // 原始相对偏角(死区已移除,不再做映射)
     dbg_yaw_small_ecd = (float)yaw_small_motor->measure.ecd;
     dbg_yaw_big_angle_out = yaw_big_motor->angle_PID.Output; // 角度环输出=速度环的速度参考
     dbg_yaw_big_current = yaw_big_motor->measure.torque; // 力矩(N·m),不是电流
     dbg_yaw_big_stop = yaw_big_motor->stop_flag;
+    dbg_yaw_big_center_ref = yaw_big_center_ref; // 参考生成PID输出(目标偏角)
 
     // 小yaw调试镜像更新(IMU世界系反馈,rad量纲)
     dbg_yaw_small_ref = -yaw_small_motor->motor_controller.pid_ref;
@@ -349,6 +385,10 @@ void GimbalTask()
     yaw_big_motor->angle_PID.Ki = dbg_yaw_big_angle_ki;
     yaw_big_motor->angle_PID.Kd = dbg_yaw_big_angle_kd;
     yaw_big_motor->angle_PID.MaxOut = dbg_yaw_big_angle_maxout;
+
+    // 大yaw参考生成PID参数写回(同镜像机制)
+    yaw_big_center_pid.Kp = dbg_yaw_big_center_kp;
+    yaw_big_center_pid.MaxOut = dbg_yaw_big_center_maxout;
 
     // 小yaw参数写回
     yaw_small_motor->motor_controller.speed_PID.Kp = dbg_yaw_small_speed_kp;
@@ -384,6 +424,6 @@ void GimbalFeedforwardUpdate()
 {
     pitch_gravity_ff = dbg_pitch_gravity_ff_k * cosf(gimba_IMU_data->Pitch * 0.0174532925f); // Pitch为度,转弧度后取cos
     dbg_pitch_gravity_ff = pitch_gravity_ff; // 镜像供EmberProbe观察实际前馈力矩
-    yaw_small_ff = -dbg_yaw_big_ff_k * yaw_big_motor->speed_PID.Output;
+    yaw_small_ff = dbg_yaw_big_ff_k * yaw_big_motor->speed_PID.Output; // 大yaw期望力矩→小yaw电压,符号含在k中
     dbg_yaw_big_ff = yaw_small_ff;
 }

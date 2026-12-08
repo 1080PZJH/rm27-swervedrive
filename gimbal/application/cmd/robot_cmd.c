@@ -129,11 +129,11 @@ static void RemoteControlSet()
         chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
         gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
     }
-    // else if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],小陀螺控制
-    // {
-    //     chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
-    //     gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
-    // }
+    else if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],小陀螺控制
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
+    }
 
     // 云台参数,确定云台控制数据
     if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 左侧开关状态为[中],视觉模式
@@ -164,6 +164,8 @@ static void RemoteControlSet()
     // else
     //     ; // 弹舱舵机控制,待添加servo_motor模块,关闭
 
+    shoot_cmd_send.shoot_mode = SHOOT_ON; // 遥控器模式下上电即使能发射机构,无需再拨右开关解除;急停仍由EmergencyHandler置OFF覆盖
+    shoot_cmd_send.bullet_speed = (Bullet_Speed_e)0; // 遥控器调试模式不指定弹速档:清掉键鼠Z键残留值,走shoot.c默认参考转速(7200rpm),否则命中15/18/30占位case摩擦轮参考被钳为0
     // 摩擦轮控制,拨轮向上打为负,向下为正
     if (rc_data[TEMP].rc.dial < -100) // 向上超过100,打开摩擦轮
         shoot_cmd_send.friction_mode = FRICTION_ON;
@@ -175,7 +177,7 @@ static void RemoteControlSet()
     else
         shoot_cmd_send.load_mode = LOAD_STOP;
     // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
-    shoot_cmd_send.shoot_rate = 8;
+    shoot_cmd_send.shoot_rate = 20;
 }
 
 /**
@@ -184,6 +186,7 @@ static void RemoteControlSet()
  */
 static void MouseKeySet()
 {
+    shoot_cmd_send.shoot_mode = SHOOT_ON; // 键鼠模式下上电即使能发射机构,F键只负责摩擦轮开关,E键负责拨弹;急停仍由EmergencyHandler置OFF覆盖
     chassis_cmd_send.vx = rc_data[TEMP].key[KEY_PRESS].w * 300 - rc_data[TEMP].key[KEY_PRESS].s * 300; // 系数待测
     chassis_cmd_send.vy = rc_data[TEMP].key[KEY_PRESS].s * 300 - rc_data[TEMP].key[KEY_PRESS].d * 300;
 
@@ -303,6 +306,17 @@ static void EmergencyHandler()
     }
     rc_lost_logged = 0;
 
+    // 急停未解除期间(estop仍置位):云台/发射与底盘保持一致,零力停机,
+    // 防止RemoteControlSet/MouseKeySet每周期重写gimbal_mode/shoot_mode绕过急停;
+    // 直到恢复条件(左开关[中])满足、estop清零后,下一周期才由模式分发函数接管
+    if (chassis_cmd_send.estop)
+    {
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+        shoot_cmd_send.shoot_mode = SHOOT_OFF;
+        shoot_cmd_send.friction_mode = FRICTION_OFF;
+        shoot_cmd_send.load_mode = LOAD_STOP;
+    }
+
     // 拨轮的向下拨超过一半进入急停模式.注意向打时下拨轮是正
     if (rc_data[TEMP].rc.dial > 300 || robot_state == ROBOT_STOP) // 还需添加重要应用和模块离线的判断
     {
@@ -316,8 +330,8 @@ static void EmergencyHandler()
         fold_cmd_send.fold_mode = FOLD_OFF;
         LOGERROR("[CMD] emergency stop!");
     }
-    // 遥控器右侧开关为[上],恢复正常运行
-    if (switch_is_up(rc_data[TEMP].rc.switch_right))
+    // 左侧开关为[中]恢复正常运行(右开关[上]仅保留小陀螺模式,不再承担急停解除)
+    if (switch_is_mid(rc_data[TEMP].rc.switch_left))
     {
         robot_state = ROBOT_READY;
         chassis_cmd_send.estop = 0;

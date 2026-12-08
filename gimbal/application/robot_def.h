@@ -27,7 +27,7 @@
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数(大yaw为DM4310,反馈为弧度制position(±12.5rad多圈),单圈角度在gimbal.c归一化到0-360°)
 #define YAW_BELT_REDUCTION 1.5f                     // 大yaw皮带减速比(云台转1圈电机轴转1.5圈),DM的position/velocity均为电机轴量纲
-#define YAW_CHASSIS_ALIGN_RAD (6.80324f / YAW_BELT_REDUCTION) // 云台指向车头时DM4310的position读数(电机轴,多圈累计).警告:实测DM上电以"单圈绝对角"初始化读数,会话内多圈累计,锚点随上电位姿整体平移约一圈(fold电机已验证),多圈计数上电清零:丢失k个电机圈=输出轴k×240°(mod 360°)偏移,1.5减速比下无法被单圈角吸收;必须每次以固定姿态上电(枪管对车头),否则跟随收敛方向会偏±120°/240°.根治方案:输出轴装绝对编码器或双IMU测相对角
+#define YAW_CHASSIS_ALIGN_RAD (0.44614f  / YAW_BELT_REDUCTION) // 云台指向车头时DM4310的position读数(电机轴,多圈累计).警告:实测DM上电以"单圈绝对角"初始化读数,会话内多圈累计,锚点随上电位姿整体平移约一圈(fold电机已验证),多圈计数上电清零:丢失k个电机圈=输出轴k×240°(mod 360°)偏移,1.5减速比下无法被单圈角吸收;必须每次以固定姿态上电(枪管对车头),否则跟随收敛方向会偏±120°/240°.根治方案:输出轴装绝对编码器或双IMU测相对角
 #define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时的电机编码器值(6020模板保留,当前未使用;pitch实际用IMU反馈,软件限位见PITCH_ANGLE_MAX/MIN)
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
@@ -47,7 +47,7 @@
 
 /* 步骤0:底盘控制量全链路统一单位 vx/vy为m/s,wz为rad/s,轮电机参考为转子rad/s(与speed_aps同量纲) */
 #define MAX_CHASSIS_V_MPS 3.5f    // 摇杆满杆/键盘单键对应的最大平移速度
-#define MAX_CHASSIS_WZ_RADPS 6.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
+#define MAX_CHASSIS_WZ_RADPS 4.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
 #define CHASSIS_FOLLOW_WZ_KP 2.0f // 跟随模式增益:wz = -K * offset_rad * |offset_rad|
 
 #define GYRO2GIMBAL_DIR_YAW_BIG -1 // 大yaw的陀螺仪方向系数,1为相同,-1为相反(实测反馈符号反向后修正)
@@ -56,9 +56,11 @@
 
 #define GYRO2GIMBAL_DIR_YAW_SMALL 1 // 小yaw的陀螺仪方向系数:若正反馈飞转(枪管持续加速转走)则改为-1,与大yaw独立验证
 
-/* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考恒为0,大yaw跟随小yaw使偏角回中 */
-#define YAW_SMALL_CENTER_ECD   137   // 小yaw处于机械中位时的编码器值(0~8191),摆到中位后按dbg_yaw_small_ecd标定
+/* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考由参考生成PID给出(不再恒为0) */
+#define YAW_SMALL_CENTER_ECD   5682   // 小yaw处于机械中位时的编码器值(0~8191),摆到中位后按dbg_yaw_small_ecd标定
 #define YAW_BIG_REL2GIMBAL_DIR -1 // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
+#define YAW_BIG_CENTER_RANGE (0.1745f) // rad,大yaw允许的最大偏角:参考生成PID输出限幅,偏角超出被拉回此边界即停
+#define YAW_BIG_CENTER_KP (0.3f)       // 参考生成系数:ref=Kp×偏角,1=完全放任(不出力),0=最强归中(硬追0),按需标定
 
 // pitch软限位(IMU原始Pitch,度,dbg_pitch_angle直接可读,跨上电有效):raw窗口[PITCH_RAW_MIN,PITCH_RAW_MAX],
 // 代码内取反到闭环帧(ref=-raw);实测方向:下挡块raw为正,上挡块为负
@@ -68,8 +70,8 @@
 // 折叠机构参数(电机角度闭环;实测DM上电时以"单圈绝对角"初始化读数,会话内多圈累计,
 // 上电锚点随上电位姿整体平移约一圈(展开位上电:展开-2.08/折叠-4.2;折叠位上电:折叠+2.0/展开+4.07),
 // 故两个目标角不能写死,由fold.c在上电首帧反馈时按锚点识别上电位姿并动态标定)
-#define FOLD_BOOT_UP_POS   (-2.20474f) // 展开位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
-#define FOLD_BOOT_DOWN_POS (1.9461f)   // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+#define FOLD_BOOT_UP_POS   (2.05558f) // 展开位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+#define FOLD_BOOT_DOWN_POS (-0.20161f)   // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
 // 折叠行程由两个上电锚点直接推得,锚点重测后自动更新,保证一致性:
 // 锚点差=行程-2πk(两锚点跨过单圈回绕边界时k=1,差为负);行程恒为正且<π,差为负则加2π还原
 #define FOLD_TRAVEL_RAD ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) < 0 ? \
