@@ -21,8 +21,8 @@
 // #define CHASSIS_BOARD //底盘板
 #define GIMBAL_BOARD  //云台板
 
-//#define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
-#define VISION_USE_UART // 使用串口发送视觉数据
+#define VISION_USE_VCP   // 使用USB虚拟串口(CDC Bulk直连,talos自瞄协议)发送视觉数据
+// #define VISION_USE_UART // 使用串口发送视觉数据(seasky协议,保留旧路径)
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数(大yaw为DM4310,反馈为弧度制position(±12.5rad多圈),单圈角度在gimbal.c归一化到0-360°)
@@ -56,16 +56,21 @@
 
 #define GYRO2GIMBAL_DIR_YAW_SMALL 1 // 小yaw的陀螺仪方向系数:若正反馈飞转(枪管持续加速转走)则改为-1,与大yaw独立验证
 
+/* 视觉目标角方向系数:自瞄方向反了改这里,只作用于视觉换算(master_process),与反馈方向系数独立,不影响手动模式
+ * 注意不要去翻GYRO2GIMBAL_DIR_*:那两个同时用于云台反馈换算(gimbal.c),翻了会正反馈飞转 */
+#define VISION_TARGET_DIR_YAW   -1 // 自瞄水平方向反了(往目标相反方向转)→改-1
+#define VISION_TARGET_DIR_PITCH 1 // 自瞄俯仰方向反了(该抬头时低头)→改-1
+
 /* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考由参考生成PID给出(不再恒为0) */
 #define YAW_SMALL_CENTER_ECD   5682   // 小yaw处于机械中位时的编码器值(0~8191),摆到中位后按dbg_yaw_small_ecd标定
 #define YAW_BIG_REL2GIMBAL_DIR -1 // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
-#define YAW_BIG_CENTER_RANGE (0.1745f) // rad,大yaw允许的最大偏角:参考生成PID输出限幅,偏角超出被拉回此边界即停
-#define YAW_BIG_CENTER_KP (0.3f)       // 参考生成系数:ref=Kp×偏角,1=完全放任(不出力),0=最强归中(硬追0),按需标定
+#define YAW_BIG_CENTER_RANGE (0.6108f) // rad,大yaw允许的最大偏角:参考生成PID输出限幅,偏角超出被拉回此边界即停
+#define YAW_BIG_CENTER_KP (0.75f)       // 参考生成系数:ref=Kp×偏角,1=完全放任(不出力),0=最强归中(硬追0),按需标定
 
 // pitch软限位(IMU原始Pitch,度,dbg_pitch_angle直接可读,跨上电有效):raw窗口[PITCH_RAW_MIN,PITCH_RAW_MAX],
 // 代码内取反到闭环帧(ref=-raw);实测方向:下挡块raw为正,上挡块为负
 #define PITCH_RAW_MIN (-30.2f) // 上方向有机械挡块(raw≈-32.2),留2°余量
-#define PITCH_RAW_MAX (9.2f)   // 下方向无机械挡块,9.2为期望的软件限位值(防止枪管下压过低)
+#define PITCH_RAW_MAX (6.0f)   // 下方向无机械挡块,9.2为期望的软件限位值(防止枪管下压过低)
 
 // 折叠机构参数(电机角度闭环;实测DM上电时以"单圈绝对角"初始化读数,会话内多圈累计,
 // 上电锚点随上电位姿整体平移约一圈(展开位上电:展开-2.08/折叠-4.2;折叠位上电:折叠+2.0/展开+4.07),

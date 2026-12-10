@@ -2,5 +2,22 @@
     "cortex-debug.openocdPath": "D:\\MSYS64\\MINGW64\\BIN\\OPENOCD.EXE",
     "cortex-debug.armToolchainPath": "D:\\MSYS64\\MINGW64\\BIN",
     "makefile.configureOnOpen": false,
-    "emberprobe.sampleFrequencyHz": 100
+    "emberprobe.sampleFrequencyHz": 100,
+    "search.exclude": {
+        "**/build": true,
+        "**/.assets": true,
+        "**/Drivers/CMSIS/DSP": true,
+        "**/Drivers/CMSIS/NN": true,
+        "**/Drivers/CMSIS/Core_A": true,
+        "**/Drivers/CMSIS/docs": true
+    },
+    "C_Cpp.files.exclude": {
+        "**/build": true,
+        "**/.assets": true,
+        "**/Drivers/CMSIS/DSP": true,
+        "**/Drivers/CMSIS/NN": true,
+        "**/Drivers/CMSIS/Core_A": true,
+        "**/Drivers/CMSIS/docs": true,
+        "**/Drivers/CMSIS/Device/ST/STM32H7xx/Source_Templates": true
+    }
 }

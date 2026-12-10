@@ -22,6 +22,9 @@
 // 遥控器摇杆死区,摇杆输出范围±660,低于该值视为回中(0),避免松手后残留小速度导致云台缓慢漂移
 #define ROCK_DEADBAND (20.0f)
 
+#define CMD_DT (0.005f)          // cmd任务周期s(200Hz),视觉角速度前馈按此积分到角度参考
+#define VISION_DEG2RAD (0.0174532925f)
+
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
 #include "can_comm.h"
@@ -37,7 +40,7 @@ static Chassis_Upload_Data_s chassis_fetch_data; // 从底盘应用接收的反�
 
 static RC_ctrl_t *rc_data;              // 遥控器数据,初始化时返回
 static Vision_Recv_s *vision_recv_data; // 视觉接收数据指针,初始化时返回
-static Vision_Send_s vision_send_data;  // 视觉发送数据
+static attitude_t *ins_attitude;        // INS姿态数据指针(1kHz刷新),VisionTask用于高频发送
 
 static Publisher_t *gimbal_cmd_pub;            // 云台控制消息发布者
 static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
@@ -56,12 +59,62 @@ static Fold_Upload_Data_s fold_fetch_data; // 从折叠机构获取的反馈信�
 
 static Robot_Status_e robot_state; // 机器人整体工作状态
 
+/* 自瞄总开关:遥控器模式拨轮每上推过-100一次翻转一次(边沿触发,无需保持),键鼠模式由G键翻转,
+ * 模式切换时清零;开启时摩擦轮同时置位,接管判断统一见VisionAimApply调用处 */
+static uint8_t vision_aim_enable = 0;
+
+/* 视觉自瞄接管:由输入分发函数(遥控器摩擦轮开启/键鼠右键)调用,统一覆盖云台参考与开火逻辑 */
+static void VisionAimApply()
+{
+    gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE; // 自瞄必须世界系角度闭环
+    // 视觉目标角为绝对参考(云台闭环帧),叠加目标角速度前馈(200Hz积分)跟踪机动目标
+    gimbal_cmd_send.yaw_small = vision_recv_data->yaw + vision_recv_data->ref_yaw_v * CMD_DT;
+    gimbal_cmd_send.pitch = vision_recv_data->pitch + vision_recv_data->ref_pitch_v * CMD_DT;
+    // 开火:视觉建议开火→固定射频连发;无建议则停弹(摩擦轮保持)
+    if (vision_recv_data->fire_mode == AUTO_FIRE)
+    {
+        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+        shoot_cmd_send.shoot_rate = 10; // 视觉建议开火时固定射频,发/秒
+    }
+    else
+        shoot_cmd_send.load_mode = LOAD_STOP;
+}
+
+/**
+ * @brief 视觉发送数据填充与发送(合并原VisionSetFlag/Altitude/Velocity三个setter调用)
+ *        由VisionTask以1kHz调用,挂在INS任务后:姿态/角速度直接取INS解算指针(1kHz新鲜);
+ *        颜色/弹速/工作模式取自200Hz RobotCMDTask维护的chassis_fetch_data(裁判数据低频变化)
+ */
+static void VisionFeedAndSend()
+{
+    if (ins_attitude == NULL)
+        ins_attitude = INS_Init(); // GimbalInit已初始化INS,此处仅获取数据指针,不会重复初始化
+    VisionSetFlag(chassis_fetch_data.enemy_color, VISION_MODE_AIM, chassis_fetch_data.bullet_speed);
+    // IMU姿态角反馈为度(×0.0174533转rad),Gyro本身是rad/s无需转换
+    VisionSetAltitude(ins_attitude->YawTotalAngle * VISION_DEG2RAD,
+                      ins_attitude->Pitch * VISION_DEG2RAD,
+                      ins_attitude->Roll * VISION_DEG2RAD);
+    VisionSetVelocity(ins_attitude->Gyro[2], // 下标[0]=pitch/[1]=roll/[2]=yaw,与gimbal.c一致
+                      ins_attitude->Gyro[0],
+                      ins_attitude->Gyro[1]);
+    VisionSend();
+}
+
+/**
+ * @brief 视觉发送任务,由StartINSTASK以1kHz调用
+ *
+ */
+void VisionTask()
+{
+    VisionFeedAndSend();
+}
+
 BMI088Instance *bmi088_test; // 云台IMU
 BMI088_Data_t bmi088_data;
 void RobotCMDInit()
 {
-    rc_data = RemoteControlInit(&huart5);   // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
-    vision_recv_data = VisionInit(&huart9); // 视觉通信串口
+    rc_data = RemoteControlInit(&huart5);        // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
+    vision_recv_data = VisionInit(&huart9);      // 视觉通信:USB CDC Bulk直连talos协议(huart9参数被忽略,保留兼容)
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
@@ -166,11 +219,14 @@ static void RemoteControlSet()
 
     shoot_cmd_send.shoot_mode = SHOOT_ON; // 遥控器模式下上电即使能发射机构,无需再拨右开关解除;急停仍由EmergencyHandler置OFF覆盖
     shoot_cmd_send.bullet_speed = (Bullet_Speed_e)0; // 遥控器调试模式不指定弹速档:清掉键鼠Z键残留值,走shoot.c默认参考转速(7200rpm),否则命中15/18/30占位case摩擦轮参考被钳为0
-    // 摩擦轮控制,拨轮向上打为负,向下为正
-    if (rc_data[TEMP].rc.dial < -100) // 向上超过100,打开摩擦轮
-        shoot_cmd_send.friction_mode = FRICTION_ON;
-    else
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
+    // 拨轮战斗开关(边沿触发):每上推过-100一次翻转一次(开→关→开),无需保持;
+    // 开启=摩擦轮+自瞄总开关同时置位,关闭=两者同时断开
+    static uint8_t dial_was_up = 0;         // 上一拍拨轮是否处于上推区(<-100)
+    uint8_t dial_is_up = (rc_data[TEMP].rc.dial < -100);
+    if (dial_is_up && !dial_was_up)         // 上升沿:本拍进入上推区且上一拍不在,仅翻转一次
+        vision_aim_enable = !vision_aim_enable;
+    dial_was_up = dial_is_up;               // 开关停在-100以下不会连续翻转,回中后才能再次触发
+    shoot_cmd_send.friction_mode = vision_aim_enable ? FRICTION_ON : FRICTION_OFF;
     // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
     if (rc_data[TEMP].rc.dial < -500)
         shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
@@ -178,6 +234,10 @@ static void RemoteControlSet()
         shoot_cmd_send.load_mode = LOAD_STOP;
     // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
     shoot_cmd_send.shoot_rate = 20;
+    // 视觉自瞄:总开关开启(拨轮上推过-100一次)且视觉有有效目标时接管云台与开火;
+    // 视觉离线/无解(target_state==NO_TARGET)自动回退纯手动,不影响摩擦轮调试
+    if (vision_aim_enable && vision_recv_data->target_state != NO_TARGET)
+        VisionAimApply();
 }
 
 /**
@@ -247,6 +307,15 @@ static void MouseKeySet()
         shoot_cmd_send.friction_mode = FRICTION_ON;
         break;
     }
+    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_G] % 2) // G键翻转自瞄总开关(与摩擦轮F键解耦,可只瞄准不开摩擦轮)
+    {
+    case 0:
+        vision_aim_enable = 0;
+        break;
+    default:
+        vision_aim_enable = 1;
+        break;
+    }
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_C] % 4) // C键设置底盘速度
     {
     case 0:
@@ -272,6 +341,10 @@ static void MouseKeySet()
 
         break;
     }
+
+    // 视觉自瞄:总开关开启(G键翻转)且视觉有有效目标时接管云台与开火;松开/关闭回手动
+    if (vision_aim_enable && vision_recv_data->target_state != NO_TARGET)
+        VisionAimApply();
 }
 
 /**
@@ -390,6 +463,14 @@ void RobotCMDTask()
     switch_left_was_up = switch_left_is_up; // 无条件更新上一拍状态,开关拨回[下]/[中]后才能再次触发边沿
 
     // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
+    // 模式切换沿:清零自瞄总开关,防止遥控器拨轮残留的使能状态带进键鼠模式
+    {
+        static uint8_t last_mode = 0; // 0=遥控器,1=键鼠
+        uint8_t cur_mode = switch_is_down(rc_data[TEMP].rc.switch_left) ? 0 : 1;
+        if (cur_mode != last_mode)
+            vision_aim_enable = 0;
+        last_mode = cur_mode;
+    }
     if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
         RemoteControlSet();
     else if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[中],键鼠控制(原[上]档位改作折叠切换)
@@ -404,8 +485,7 @@ void RobotCMDTask()
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 
-    // 设置视觉发送数据,还需增加加速度和角速度数据
-    // VisionSetFlag(chassis_fetch_data.enemy_color,,chassis_fetch_data.bullet_speed)
+    // 视觉发送已移至VisionTask(1kHz,由StartINSTASK调度),此处仅维护chassis_fetch_data等低频配置数据
 
     // 推送消息,双板通信,视觉通信等
     // 其他应用所需的控制数据在remotecontrolsetmode和mousekeysetmode中完成设置
@@ -418,5 +498,4 @@ void RobotCMDTask()
     PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);
     PubPushMessage(fold_cmd_pub, (void *)&fold_cmd_send);
-    VisionSend();
 }

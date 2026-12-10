@@ -64,7 +64,8 @@
   */
 
 /* USER CODE BEGIN EXPORTED_TYPES */
-
+/* 用户层接收/发送回调:无参数,接收长度通过 usb_rx_len 获取(USB接收在USB中断上下文逐包触发,单个包最大64字节) */
+typedef void (*USBCallback)(void);
 /* USER CODE END EXPORTED_TYPES */
 
 /**
@@ -93,7 +94,7 @@
 extern USBD_CDC_ItfTypeDef USBD_Interface_fops_HS;
 
 /* USER CODE BEGIN EXPORTED_VARIABLES */
-
+extern volatile uint32_t usb_rx_len; /* 最近一次USB接收包的字节数,在rx_cbk中断上下文内读取 */
 /* USER CODE END EXPORTED_VARIABLES */
 
 /**
@@ -108,7 +109,8 @@ extern USBD_CDC_ItfTypeDef USBD_Interface_fops_HS;
 uint8_t CDC_Transmit_HS(uint8_t* Buf, uint16_t Len);
 
 /* USER CODE BEGIN EXPORTED_FUNCTIONS */
-
+/* 注册用户收发回调并返回接收缓冲区指针(tx_cbk当前未使用,预留),MasterProcess用 */
+uint8_t *CDCInitRxbufferNcallback(USBCallback tx_cbk, USBCallback rx_cbk);
 /* USER CODE END EXPORTED_FUNCTIONS */
 
 /**
