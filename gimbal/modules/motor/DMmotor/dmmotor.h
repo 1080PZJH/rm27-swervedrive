@@ -47,6 +47,7 @@ typedef struct
     float *other_angle_feedback_ptr;
     float *other_speed_feedback_ptr;
     float *speed_feedforward_ptr;
+    float *speed_ref_ff_ptr; // 速度参考前馈指针(速度量纲,叠加到速度环pid_ref上)
     float *current_feedforward_ptr;
     float pid_ref;
     Motor_Working_Type_e stop_flag;

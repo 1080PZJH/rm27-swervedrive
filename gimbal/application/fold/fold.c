@@ -43,7 +43,7 @@ void FoldInit()
 {
     Motor_Init_Config_s fold_config = {
         .can_init_config = {
-            .can_handle = &hcan2,
+            .can_handle = &hcan3,
             .tx_id = 2,
             .rx_id = 2,
         },

@@ -650,6 +650,7 @@ void ChassisTask()
     PubPushMessage(chassis_pub, (void *)&chassis_feedback_data);
 #endif
 #ifdef CHASSIS_BOARD
+    chassis_feedback_data.chassis_gz = Chassis_IMU_data->Gyro[2]; // 底盘自旋角速度(rad/s),云台大yaw小陀螺前馈用
     CANCommSend(chasiss_can_comm, (void *)&chassis_feedback_data);
 #endif // CHASSIS_BOARD
 }

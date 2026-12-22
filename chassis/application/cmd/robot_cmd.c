@@ -176,11 +176,11 @@ static void RemoteControlSet()
     if (switch_is_down(rc_data[TEMP].rc.switch_left) || vision_recv_data->target_state == NO_TARGET)
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
         // 临时:yaw单速度环调试,摇杆直接映射±2rad/s速度参考(松手=0停转);
-        // 速度环调好后切串级时必须恢复角度增量模式: gimbal_cmd_send.yaw_big += 0.005f * rocker_l_
+        // 速度环调好后切串级时必须恢复角度增量模式: gimbal_cmd_send.yaw_small += 0.005f * rocker_l_
         if ((float)rc_data[TEMP].rc.rocker_l_ > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l_ < -ROCK_DEADBAND)
-            gimbal_cmd_send.yaw_big = 2.0f * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f;
+            gimbal_cmd_send.yaw_small = 2.0f * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f;
         else
-            gimbal_cmd_send.yaw_big = 0;
+            gimbal_cmd_send.yaw_small = 0;
         gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1; // 角度增量,作为串级角度环参考
     }
     // 云台软件限位
@@ -221,7 +221,7 @@ static void MouseKeySet()
     chassis_cmd_send.vx = MAX_CHASSIS_V_MPS * (float)(rc_data[TEMP].key[KEY_PRESS].w - rc_data[TEMP].key[KEY_PRESS].s);
     chassis_cmd_send.vy = MAX_CHASSIS_V_MPS * (float)(rc_data[TEMP].key[KEY_PRESS].s - rc_data[TEMP].key[KEY_PRESS].d);
 
-    gimbal_cmd_send.yaw_big += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
+    gimbal_cmd_send.yaw_small += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
     gimbal_cmd_send.pitch += (float)rc_data[TEMP].mouse.y / 660 * 10;
     // LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_ANGLE_MIN, PITCH_ANGLE_MAX); // 软件限位已禁用
 

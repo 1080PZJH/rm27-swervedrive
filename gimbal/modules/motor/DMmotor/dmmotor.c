@@ -57,6 +57,13 @@ static void DMMotorDecode(CANInstance *motor_can)//解析电机反馈数据
 
 static void DMMotorLostCallback(void *motor_ptr)
 {
+    // 电机掉线后周期性重发使能帧:小电脑USB单独供电先于整车(电机)上电时,
+    // 初始化时仅发送一次的使能帧不会被后上电的电机收到,电机保持失能、不回复反馈,
+    // 表现为"DM电机通信失败"。回调以100Hz触发,每10次(100ms)重发一次,
+    // 电机恢复反馈后daemon自动喂狗,重发停止
+    DMMotorInstance *motor = (DMMotorInstance *)motor_ptr;
+    if (++motor->lost_cnt % 10 == 0)
+        DMMotorSetMode(DM_CMD_MOTOR_MODE, motor);
 }
 void DMMotorCaliEncoder(DMMotorInstance *motor)//校准电机编码器
 {
@@ -75,6 +82,7 @@ DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config)
     motor->other_angle_feedback_ptr = config->controller_param_init_config.other_angle_feedback_ptr;
     motor->other_speed_feedback_ptr = config->controller_param_init_config.other_speed_feedback_ptr;
     motor->speed_feedforward_ptr = config->controller_param_init_config.speed_feedforward_ptr;
+    motor->speed_ref_ff_ptr = config->controller_param_init_config.speed_ref_ff_ptr;
 
     config->can_init_config.can_module_callback = DMMotorDecode;
     config->can_init_config.id = motor;
@@ -190,6 +198,10 @@ void DMMotorControl()//在MotorControlTask中同步调用，500Hz
         
         if (setting->close_loop_type & SPEED_LOOP)
         {
+            // 速度参考前馈(速度量纲,如底盘自旋补偿):叠加到速度环参考上,与反馈同帧同量纲
+            if ((setting->feedforward_flag & SPEED_REF_FEEDFORWARD) && motor->speed_ref_ff_ptr)
+                pid_ref += *motor->speed_ref_ff_ptr;
+
             // 速度环
             if (setting->speed_feedback_source == OTHER_FEED)
                 feedback = *motor->other_speed_feedback_ptr;

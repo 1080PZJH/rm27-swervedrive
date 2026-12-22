@@ -80,7 +80,7 @@ void ShootInit()
     // 左摩擦轮
     Motor_Init_Config_s friction_config = {
         .can_init_config = {
-            .can_handle = &hcan3,
+            .can_handle = &hcan2,
         },
         .controller_param_init_config = {
             .speed_PID = {
@@ -119,7 +119,7 @@ void ShootInit()
     // 拨盘电机
     Motor_Init_Config_s loader_config = {
         .can_init_config = {
-            .can_handle = &hcan3,
+            .can_handle = &hcan2,
             .tx_id = 3,
         },
         .controller_param_init_config = {
@@ -322,8 +322,8 @@ void ShootTask()
             DJIMotorSetRef(friction_r, 0);
             break;
         default: // 当前为了调试设定的默认值,还没有加入裁判系统无法读取弹速
-            DJIMotorSetRef(friction_l, FRICTION_RPM_2_APS(7200));
-            DJIMotorSetRef(friction_r, FRICTION_RPM_2_APS(7200));
+            DJIMotorSetRef(friction_l, FRICTION_RPM_2_APS(6200));//6200
+            DJIMotorSetRef(friction_r, FRICTION_RPM_2_APS(6200));
             break;
         }
     }

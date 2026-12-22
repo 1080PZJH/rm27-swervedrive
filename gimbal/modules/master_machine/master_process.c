@@ -173,6 +173,14 @@ static void VisionCmdResolve(void)
  */
 static void DecodeVision(void)
 {
+    static uint32_t last_rx_ms = 0;
+    uint32_t now_ms = (uint32_t)DWT_GetTimeline_ms();
+    /* USB断线/重枚举可能导致半帧残留(如payload组包中途中断),距上一包超过50ms
+       则丢弃残帧状态,从帧头重新同步,避免重连后首帧被污染 */
+    if (now_ms - last_rx_ms > 50 && parse_state != PARSE_SOF)
+        parse_state = PARSE_SOF;
+    last_rx_ms = now_ms;
+
     for (uint32_t i = 0; i < usb_rx_len; ++i)
     {
         uint8_t byte = vision_usb_rx_buff[i];

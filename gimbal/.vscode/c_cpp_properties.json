@@ -64,7 +64,7 @@
             ],
             "cStandard": "gnu11",
             "intelliSenseMode": "windows-gcc-arm",
-            "compilerPath": "arm-none-eabi-gcc"
+            "compilerPath": "D:/msys64/mingw64/bin/arm-none-eabi-gcc.exe"
         }
     ]
 }

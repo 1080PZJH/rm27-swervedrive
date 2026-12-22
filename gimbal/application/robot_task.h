@@ -83,6 +83,7 @@ __attribute__((noreturn)) void StartMOTORTASK(void const *argument)
     for (;;)
     {
         motor_start = DWT_GetTimeline_ms();
+        GimbalFeedbackUpdate(); // 1kHz刷新IMU反馈缓冲,先于电机闭环,反馈延迟从最大5ms降到1ms
         MotorControlTask();
         GimbalFeedforwardUpdate(); // 1kHz刷新云台前馈(pitch重力+小yaw解耦),依赖DMMotorControl本拍输出,必须在其后调用
         motor_dt = DWT_GetTimeline_ms() - motor_start;

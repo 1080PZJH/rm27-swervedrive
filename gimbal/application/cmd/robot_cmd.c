@@ -15,7 +15,7 @@
 #include "bsp_log.h"
 
 // 私有宏:对齐角由DM4310的position读数(rad)换算成度,与yaw_motor_single_round_angle(0-360°)同量纲
-#define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_RAD * 57.29578f) // 对齐时的角度,0-360,≈25.3°(输出轴)
+#define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_RAD * 57.29578f) // 对齐时的角度,0-360,≈-8.96°(输出轴,2026-12-13按offset实测校正)
 
 // pitch/小yaw软件限位已统一放到robot_def.h(云台机构参数集中管理)
 
@@ -67,6 +67,7 @@ static uint8_t vision_aim_enable = 0;
 static void VisionAimApply()
 {
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE; // 自瞄必须世界系角度闭环
+    gimbal_cmd_send.vision_aim = 1; // 通知gimbal当前处于自瞄接管(大yaw归中死区切换为AIM宏)
     // 视觉目标角为绝对参考(云台闭环帧),叠加目标角速度前馈(200Hz积分)跟踪机动目标
     gimbal_cmd_send.yaw_small = vision_recv_data->yaw + vision_recv_data->ref_yaw_v * CMD_DT;
     gimbal_cmd_send.pitch = vision_recv_data->pitch + vision_recv_data->ref_pitch_v * CMD_DT;
@@ -141,6 +142,7 @@ void RobotCMDInit()
 #endif // GIMBAL_BOARD
     gimbal_cmd_send.pitch = 0;
     gimbal_cmd_send.pitch_torque = 0; // DM pitch电机扭矩,默认不叠加
+    gimbal_cmd_send.chassis_gz = 0;   // 底盘自旋角速度前馈默认0,非小陀螺模式恒为0
     fold_cmd_send.fold_mode = FOLD_OFF; // 上电默认零力停机,拨左开关[上]才展开/折叠,不自动动作;
                                         // 目标角由fold.c上电首帧按锚点动态标定,任意姿态上电均可正确判向;
                                         // 注意:上电零力期间机构可能因重力/pitch反作用矩下垂,建议展开位(有机械限位)上电
@@ -151,13 +153,19 @@ void RobotCMDInit()
 /**
  * @brief 根据gimbal app传回的当前电机角度计算和零位的误差
  *        单圈绝对角度的范围是0~360,说明文档中有图示
- *
+ *        云台总指向偏角=大yaw偏角+小yaw相对偏角(二者均为云台逆时针为正),
+ *        小陀螺/跟随模式下底盘速度坐标映射与跟随环都以总偏角为准
  */
 static void CalcOffsetAngle()
 {
     // DM4310倒装:position增大方向为逆时针,与底盘逆时针为正的约定相同,
     // 直接求与对齐角的差并折回±180°即可,云台逆时针转时offset为正
     float diff = (float)gimbal_fetch_data.yaw_motor_single_round_angle - YAW_ALIGN_ANGLE;
+    // 叠加小yaw相对偏角(归中环反馈,rad→度),注意取负号:
+    // 归中环负反馈稳定要求偏角符号为"枪管沿DM正方向偏为负"(即与大yaw单圈角"position增大方向为正"恒相反,
+    // 推导:枪管被小yaw IMU闭环保持不动,φ̇=-ω_载体,收敛要求反馈=-φ),故叠加进offset_angle须取反;
+    // 不取反会把跟随误差放大成2倍偏角,小陀螺时vx/vy到底盘系的映射也偏差2倍偏角
+    diff -= gimbal_fetch_data.yaw_small_rel_angle * 57.29578f;
     while (diff > 180.0f)
         diff -= 360.0f;
     while (diff < -180.0f)
@@ -199,16 +207,16 @@ static void RemoteControlSet()
     {
         // 摇杆速率(rad/s)/200Hz=每周期增量,须与各轴角度环MaxOut匹配
         if ((float)rc_data[TEMP].rc.rocker_l_ > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l_ < -ROCK_DEADBAND)
-            gimbal_cmd_send.yaw_small += (7.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f; // 小yaw:满杆10rad/s,与MaxOut一致;大yaw由偏角归中环自动跟随
+            gimbal_cmd_send.yaw_small += (15.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f; // 小yaw:满杆10rad/s,与MaxOut一致;大yaw由偏角归中环自动跟随
         if ((float)rc_data[TEMP].rc.rocker_l1 > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l1 < -ROCK_DEADBAND)
-            gimbal_cmd_send.pitch += (3.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l1 / 660.0f;      // pitch:满杆3rad/s,与MaxOut一致
+            gimbal_cmd_send.pitch -= (3.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l1 / 660.0f;      // pitch:满杆3rad/s,与MaxOut一致
     }
     
     // 云台软件限位已移至RobotCMDTask:用pitch电机position反馈做超限判断(遥控器/键鼠两条路径统一覆盖)
     // 小yaw不再做世界系软限位:大yaw偏角归中环会把相对偏角拉回中位,机械行程由偏角环保证
 
     // 底盘参数,单位m/s(满杆=MAX_CHASSIS_V_MPS),目前没有加入小陀螺(调试似乎暂时没有必要)
-    chassis_cmd_send.vx = -MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 右摇杆纵向=前进(x轴),满杆3.5m/s
+    chassis_cmd_send.vx =  -MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f; // 右摇杆纵向=前进(x轴),满杆3.5m/s
     chassis_cmd_send.vy =  MAX_CHASSIS_V_MPS * (float)rc_data[TEMP].rc.rocker_r_ / 660.0f; // 右摇杆水平=平移(y轴,向左为正)
 
     // 发射参数
@@ -471,12 +479,17 @@ void RobotCMDTask()
             vision_aim_enable = 0;
         last_mode = cur_mode;
     }
+    gimbal_cmd_send.vision_aim = 0; // 每周期先清自瞄接管标志,视觉接管时由VisionAimApply置1
     if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
         RemoteControlSet();
     else if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[中],键鼠控制(原[上]档位改作折叠切换)
         MouseKeySet();
 
     PitchSoftLimit(); // pitch软限位,遥控器/键鼠两条路径统一覆盖
+
+    // 底盘自旋角速度前馈下发:仅小陀螺模式把底盘IMU实测gz透传给gimbal(大yaw速度参考前馈),
+    // 其余模式强制0——跟随模式下若叠加该前馈,大yaw会反向抵消底盘旋转,offset_angle不再变化,底盘跟随环失掉误差来源
+    gimbal_cmd_send.chassis_gz = (chassis_cmd_send.chassis_mode == CHASSIS_ROTATE) ? chassis_fetch_data.chassis_gz : 0.0f;
 
     // 折叠/展开过程中强制pitch参考为水平并屏蔽打杆:闭环帧ref=0对应IMU Pitch=0°(水平),
     // pitch为IMU世界系闭环,参考恒0即可让pitch电机自动补偿fold电机转动,保持云台水平

@@ -17,18 +17,17 @@
 #include "stdint.h"
 
 /* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义! */
-//#define ONE_BOARD // 单板控制整车
+// #define ONE_BOARD // 单板控制整车
 #define CHASSIS_BOARD //底盘板
-//#define GIMBAL_BOARD  //云台板
+// #define GIMBAL_BOARD  //云台板
 
-#define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
-// #define VISION_USE_UART // 使用串口发送视觉数据
+#define VISION_USE_VCP   // 使用USB虚拟串口(CDC Bulk直连,talos自瞄协议)发送视觉数据
+// #define VISION_USE_UART // 使用串口发送视觉数据(seasky协议,保留旧路径)
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
-// 云台参数(大yaw为DM4310,反馈为弧度制position(±12.5rad多圈),单圈角度在云台板归一化到0-360°后经CAN发送)
-#define YAW_BELT_REDUCTION 1.5f                     // 大yaw皮带减速比(云台转1圈电机轴转1.5圈),DM的position/velocity均为电机轴量纲
-#define YAW_CHASSIS_ALIGN_RAD (0.44614f / YAW_BELT_REDUCTION) // 云台指向底盘车头时DM4310的position读数0.6624rad(电机轴)折算到输出轴≈0.4416rad(≈25.3°)
-#define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时的电机编码器值(6020模板保留,当前未使用;pitch实际用IMU反馈,软件限位见云台板PITCH_ANGLE_MAX/MIN)
+// 云台参数(大yaw为DM4310,1:1直驱无减速,反馈为弧度制position(±12.5rad多圈),电机轴=输出轴,单圈角度在gimbal.c归一化到0-360°)
+#define YAW_CHASSIS_ALIGN_RAD (2.8418f) // 云台指向车头时DM4310的position读数(rad,1:1下电机轴读数即输出轴角度);拆除皮带后机械零位可能移动,按"枪管对车头姿态上电、offset_angle≈0"重新核对
+#define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时的电机编码器值(6020模板保留,当前未使用;pitch实际用IMU反馈,软件限位见PITCH_ANGLE_MAX/MIN)
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 // 发射参数
@@ -47,12 +46,41 @@
 
 /* 步骤0:底盘控制量全链路统一单位 vx/vy为m/s,wz为rad/s,轮电机参考为转子rad/s(与speed_aps同量纲) */
 #define MAX_CHASSIS_V_MPS 3.5f    // 摇杆满杆/键盘单键对应的最大平移速度
-#define MAX_CHASSIS_WZ_RADPS 4.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
-#define CHASSIS_FOLLOW_WZ_KP 2.0f // 跟随模式增益:wz = -K * offset_rad * |offset_rad|
+#define MAX_CHASSIS_WZ_RADPS 6.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
+#define CHASSIS_FOLLOW_WZ_KP 4.0f // 跟随模式增益:wz = -K * offset_rad * |offset_rad|
 
-#define GYRO2GIMBAL_DIR_YAW 1   // 陀螺仪数据相较于云台的yaw的方向,1为相同,-1为相反
-#define GYRO2GIMBAL_DIR_PITCH 1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
-#define GYRO2GIMBAL_DIR_ROLL 1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
+#define GYRO2GIMBAL_DIR_YAW_BIG -1 // 大yaw的陀螺仪方向系数,1为相同,-1为相反(实测反馈符号反向后修正)
+#define GYRO2GIMBAL_DIR_PITCH   -1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
+#define GYRO2GIMBAL_DIR_ROLL     1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
+
+#define GYRO2GIMBAL_DIR_YAW_SMALL 1 // 小yaw的陀螺仪方向系数:若正反馈飞转(枪管持续加速转走)则改为-1,与大yaw独立验证
+
+/* 视觉目标角方向系数:自瞄方向反了改这里,只作用于视觉换算(master_process),与反馈方向系数独立,不影响手动模式
+ * 注意不要去翻GYRO2GIMBAL_DIR_*:那两个同时用于云台反馈换算(gimbal.c),翻了会正反馈飞转 */
+#define VISION_TARGET_DIR_YAW   -1 // 自瞄水平方向反了(往目标相反方向转)→改-1
+#define VISION_TARGET_DIR_PITCH -1 // 自瞄俯仰方向反了(该抬头时低头)→改-1
+
+/* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考=偏角的死区钳位:死区内跟随不出力,小yaw偏角超死区才拉回边界归中 */
+#define YAW_SMALL_CENTER_ECD   7495   // 小yaw处于机械中位时的编码器值(0~8191),摆到中位后按dbg_yaw_small_ecd标定
+#define YAW_BIG_REL2GIMBAL_DIR -1 // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
+#define YAW_BIG_CENTER_DEADZONE (2.0f) // 度,大yaw归中死区:|小yaw偏角|小于此值大yaw不出归中力矩(仅速度环阻尼保持),超过才拉回死区边界;须远小于小yaw机械行程
+
+// pitch软限位(IMU原始Pitch,度,dbg_pitch_angle直接可读,跨上电有效):raw窗口[PITCH_RAW_MIN,PITCH_RAW_MAX],
+// 代码内取反到闭环帧(ref=-raw);实测方向:下挡块raw为正,上挡块为负
+#define PITCH_RAW_MIN (-30.2f) // 上方向有机械挡块(raw≈-32.2),留2°余量
+#define PITCH_RAW_MAX (6.0f)   // 下方向无机械挡块,9.2为期望的软件限位值(防止枪管下压过低)
+
+// 折叠机构参数(电机角度闭环;实测DM上电时以"单圈绝对角"初始化读数,会话内多圈累计,
+// 上电锚点随上电位姿整体平移约一圈(展开位上电:展开-2.08/折叠-4.2;折叠位上电:折叠+2.0/展开+4.07),
+// 故两个目标角不能写死,由fold.c在上电首帧反馈时按锚点识别上电位姿并动态标定)
+#define FOLD_BOOT_UP_POS   (2.05558f) // 展开位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+#define FOLD_BOOT_DOWN_POS (-0.20161f)   // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+// 折叠行程由两个上电锚点直接推得,锚点重测后自动更新,保证一致性:
+// 锚点差=行程-2πk(两锚点跨过单圈回绕边界时k=1,差为负);行程恒为正且<π,差为负则加2π还原
+#define FOLD_TRAVEL_RAD ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) < 0 ? \
+                         ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) + 6.28319f) : \
+                         (FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS))
+#define FOLD_SPEED_RADPS 3.0f     // 折叠/展开过程fold电机角速度(rad/s),匀速斜坡限速;过大pitch闭环来不及补偿,云台无法保持水平
 
 // 检查是否出现主控板定义冲突,只允许一个开发板定义存在,否则编译会自动报错
 #if (defined(ONE_BOARD) && defined(CHASSIS_BOARD)) || \
@@ -130,6 +158,14 @@ typedef enum
     LOAD_BURSTFIRE, // 连发
 } loader_mode_e;
 
+// 折叠模式设置
+typedef enum
+{
+    FOLD_OFF = 0,  // 折叠机构零输入(停机)
+    FOLD_UP,       // 展开
+    FOLD_DOWN,     // 折叠
+} fold_mode_e;
+
 // 功率限制,从裁判系统获取,是否有必要保留?
 typedef struct
 { // 功率控制
@@ -160,11 +196,11 @@ typedef struct
 // cmd发布的云台控制数据,由gimbal订阅
 typedef struct
 { // 云台角度控制
-    float yaw_big; // 大yaw角度参考(rad),与云台工程字段名保持一致
     float pitch;
-    float chassis_rotate_wz;
-    float pitch_torque;//DMpitch电机扭矩
-    
+    float yaw_small;    // 小yaw角度参考(rad),IMU世界系角度闭环;大yaw由偏角归中环自行跟随,无参考
+    float chassis_gz;   // 底盘自旋角速度(rad/s,底盘IMU Gyro[2]),仅CHASSIS_ROTATE模式非零,大yaw速度参考前馈用
+    float pitch_torque; // DMpitch电机扭矩
+
     gimbal_mode_e gimbal_mode;
 } Gimbal_Ctrl_Cmd_s;
 
@@ -179,6 +215,21 @@ typedef struct
     uint8_t rest_heat;
     float shoot_rate; // 连续发射的射频,unit per s,发/秒
 } Shoot_Ctrl_Cmd_s;
+
+// cmd发布的折叠控制数据,由fold订阅
+typedef struct
+{
+    fold_mode_e fold_mode;
+} Fold_Ctrl_Cmd_s;
+
+// fold发布的反馈数据,由cmd订阅:折叠/展开过程中cmd强制pitch参考为水平,并据两个目标角判切换方向
+typedef struct
+{
+    float fold_angle;         // fold电机当前角度(运动中为斜坡轨迹中间值,停机时为position反馈)
+    float fold_up_ref;        // 动态标定的展开位置参考(rad,上电首帧锚点+行程推得)
+    float fold_down_ref;      // 动态标定的折叠位置参考(rad)
+    uint8_t fold_in_progress; // 1=折叠/展开运动中,0=到位或停机
+} Fold_Upload_Data_s;
 
 /* ----------------gimbal/shoot/chassis发布的反馈数据----------------*/
 /**
@@ -199,6 +250,7 @@ typedef struct
     uint8_t rest_heat;           // 剩余枪口热量
     Bullet_Speed_e bullet_speed; // 弹速限制
     Enemy_Color_e enemy_color;   // 0 for blue, 1 for red
+    float chassis_gz;            // 底盘IMU自旋角速度(rad/s,Gyro[2]),小陀螺时大yaw速度参考前馈用(双板字段顺序必须一致)
 
 } Chassis_Upload_Data_s;
 
@@ -207,6 +259,7 @@ typedef struct
 {
     attitude_t gimbal_imu_data;
     uint16_t yaw_motor_single_round_angle;
+    float yaw_small_rel_angle; // 小yaw相对大yaw载体的偏角(rad),云台逆时针为正,与yaw_motor_single_round_angle同约定,供robot_cmd叠加进offset_angle
 } Gimbal_Upload_Data_s;
 
 typedef struct

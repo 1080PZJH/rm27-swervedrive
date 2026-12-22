@@ -43,6 +43,7 @@ typedef enum
     FEEDFORWARD_NONE = 0b00,                                                 // 不使用前馈
     CURRENT_FEEDFORWARD = 0b01,                                              // 电流前馈,叠加到电流环输出
     SPEED_FEEDFORWARD = 0b10,                                                // 速度前馈,叠加到速度环输出
+    SPEED_REF_FEEDFORWARD = 0b100,                                           // 速度参考前馈,叠加到速度环参考(速度量纲,如自旋补偿),与SPEED_FEEDFORWARD(力矩量纲)独立
     CURRENT_AND_SPEED_FEEDFORWARD = CURRENT_FEEDFORWARD | SPEED_FEEDFORWARD, // 电流前馈+速度前馈
 } Feedfoward_Type_e;
 
@@ -127,6 +128,7 @@ typedef struct
     float *other_speed_feedback_ptr; // 速度反馈数据指针,单位为angle per sec
 
     float *speed_feedforward_ptr;   // 速度前馈数据指针
+    float *speed_ref_ff_ptr;        // 速度参考前馈数据指针(与速度反馈同量纲,叠加在速度环参考上)
     float *current_feedforward_ptr; // 电流前馈数据指针
 
     PID_Init_Config_s current_PID; // 电流环PID参数

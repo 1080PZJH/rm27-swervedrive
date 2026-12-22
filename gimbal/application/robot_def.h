@@ -25,9 +25,8 @@
 // #define VISION_USE_UART // 使用串口发送视觉数据(seasky协议,保留旧路径)
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
-// 云台参数(大yaw为DM4310,反馈为弧度制position(±12.5rad多圈),单圈角度在gimbal.c归一化到0-360°)
-#define YAW_BELT_REDUCTION 1.5f                     // 大yaw皮带减速比(云台转1圈电机轴转1.5圈),DM的position/velocity均为电机轴量纲
-#define YAW_CHASSIS_ALIGN_RAD (0.44614f  / YAW_BELT_REDUCTION) // 云台指向车头时DM4310的position读数(电机轴,多圈累计).警告:实测DM上电以"单圈绝对角"初始化读数,会话内多圈累计,锚点随上电位姿整体平移约一圈(fold电机已验证),多圈计数上电清零:丢失k个电机圈=输出轴k×240°(mod 360°)偏移,1.5减速比下无法被单圈角吸收;必须每次以固定姿态上电(枪管对车头),否则跟随收敛方向会偏±120°/240°.根治方案:输出轴装绝对编码器或双IMU测相对角
+// 云台参数(大yaw为DM4310,1:1直驱无减速,反馈为弧度制position(±12.5rad多圈),电机轴=输出轴,单圈角度在gimbal.c归一化到0-360°)
+#define YAW_CHASSIS_ALIGN_RAD (2.8418f) // 云台指向车头时DM4310的position读数(rad,1:1下电机轴读数即输出轴角度);拆除皮带后机械零位可能移动,按"枪管对车头姿态上电、offset_angle≈0"重新核对
 #define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时的电机编码器值(6020模板保留,当前未使用;pitch实际用IMU反馈,软件限位见PITCH_ANGLE_MAX/MIN)
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
@@ -52,7 +51,7 @@
 
 #define GYRO2GIMBAL_DIR_YAW_BIG -1 // 大yaw的陀螺仪方向系数,1为相同,-1为相反(实测反馈符号反向后修正)
 #define GYRO2GIMBAL_DIR_PITCH   -1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
-#define GYRO2GIMBAL_DIR_ROLL     1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
+#define GYRO2GIMBAL_DIR_ROLL    -1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
 
 #define GYRO2GIMBAL_DIR_YAW_SMALL 1 // 小yaw的陀螺仪方向系数:若正反馈飞转(枪管持续加速转走)则改为-1,与大yaw独立验证
 
@@ -61,16 +60,24 @@
 #define VISION_TARGET_DIR_YAW   -1 // 自瞄水平方向反了(往目标相反方向转)→改-1
 #define VISION_TARGET_DIR_PITCH 1 // 自瞄俯仰方向反了(该抬头时低头)→改-1
 
-/* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考由参考生成PID给出(不再恒为0) */
-#define YAW_SMALL_CENTER_ECD   5682   // 小yaw处于机械中位时的编码器值(0~8191),摆到中位后按dbg_yaw_small_ecd标定
+/* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考=偏角的死区钳位:死区内跟随不出力,小yaw偏角超死区才拉回边界归中 */
+/* 小yaw机械左右限位编码器值(0~8191):手动把枪管顶到左/右机械挡块,分别按dbg_yaw_small_ecd读数填入;
+ * 中位YAW_SMALL_CENTER_ECD由两限位自动取中点算得,标定完限位即无需单独标中位 */
+#define YAW_SMALL_LIMIT_LEFT_ECD  6437 // TODO: 左限位标定值(标定前临时等于旧中位7495,保证中位计算结果不变)
+#define YAW_SMALL_LIMIT_RIGHT_ECD  271 // TODO: 右限位标定值(标定前临时等于旧中位7495,保证中位计算结果不变)
+/* 中点=(左+右)/2;两限位跨过编码器0点回绕时(差值绝对值>4096)先整体平移一圈再取平均并对8192取模 */
+#define YAW_SMALL_CENTER_ECD (((YAW_SMALL_LIMIT_LEFT_ECD - YAW_SMALL_LIMIT_RIGHT_ECD) > 4096 || \
+                               (YAW_SMALL_LIMIT_LEFT_ECD - YAW_SMALL_LIMIT_RIGHT_ECD) < -4096) ? \
+                              (((YAW_SMALL_LIMIT_LEFT_ECD + YAW_SMALL_LIMIT_RIGHT_ECD + 8192) / 2) % 8192) : \
+                              ((YAW_SMALL_LIMIT_LEFT_ECD + YAW_SMALL_LIMIT_RIGHT_ECD) / 2))
 #define YAW_BIG_REL2GIMBAL_DIR -1 // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
-#define YAW_BIG_CENTER_RANGE (0.6108f) // rad,大yaw允许的最大偏角:参考生成PID输出限幅,偏角超出被拉回此边界即停
-#define YAW_BIG_CENTER_KP (0.75f)       // 参考生成系数:ref=Kp×偏角,1=完全放任(不出力),0=最强归中(硬追0),按需标定
+#define YAW_BIG_CENTER_DEADZONE (4.0f) // 度,大yaw归中死区:|小yaw偏角|小于此值大yaw不出归中力矩(仅速度环阻尼保持),超过才拉回死区边界;须远小于小yaw机械行程
+#define YAW_BIG_CENTER_DEADZONE_AIM (35.0f) // 度,自瞄接管时的大yaw归中死区:自瞄时小yaw由视觉世界系闭环,大yaw无需频繁跟随归中,死区可放宽以减少大yaw抖动;按实际调参修改
 
 // pitch软限位(IMU原始Pitch,度,dbg_pitch_angle直接可读,跨上电有效):raw窗口[PITCH_RAW_MIN,PITCH_RAW_MAX],
 // 代码内取反到闭环帧(ref=-raw);实测方向:下挡块raw为正,上挡块为负
-#define PITCH_RAW_MIN (-30.2f) // 上方向有机械挡块(raw≈-32.2),留2°余量
-#define PITCH_RAW_MAX (6.0f)   // 下方向无机械挡块,9.2为期望的软件限位值(防止枪管下压过低)
+#define PITCH_RAW_MIN (-6.0f) // 上方向有机械挡块(raw≈-32.2),留2°余量
+#define PITCH_RAW_MAX (30.2f)   // 下方向无机械挡块,9.2为期望的软件限位值(防止枪管下压过低)
 
 // 折叠机构参数(电机角度闭环;实测DM上电时以"单圈绝对角"初始化读数,会话内多圈累计,
 // 上电锚点随上电位姿整体平移约一圈(展开位上电:展开-2.08/折叠-4.2;折叠位上电:折叠+2.0/展开+4.07),
@@ -200,9 +207,10 @@ typedef struct
 { // 云台角度控制
     float pitch;
     float yaw_small;    // 小yaw角度参考(rad),IMU世界系角度闭环;大yaw由偏角归中环自行跟随,无参考
-    float chassis_rotate_wz;
+    float chassis_gz;   // 底盘自旋角速度(rad/s,底盘IMU Gyro[2]),仅CHASSIS_ROTATE模式非零,大yaw速度参考前馈用
     float pitch_torque; // DMpitch电机扭矩
 
+    uint8_t vision_aim; // 视觉自瞄接管标志:1=自瞄接管云台(大yaw归中死区切换为YAW_BIG_CENTER_DEADZONE_AIM),0=手动
     gimbal_mode_e gimbal_mode;
 } Gimbal_Ctrl_Cmd_s;
 
@@ -252,6 +260,7 @@ typedef struct
     uint8_t rest_heat;           // 剩余枪口热量
     Bullet_Speed_e bullet_speed; // 弹速限制
     Enemy_Color_e enemy_color;   // 0 for blue, 1 for red
+    float chassis_gz;            // 底盘IMU自旋角速度(rad/s,Gyro[2]),小陀螺时大yaw速度参考前馈用(双板字段顺序必须一致)
 
 } Chassis_Upload_Data_s;
 
@@ -260,6 +269,7 @@ typedef struct
 {
     attitude_t gimbal_imu_data;
     uint16_t yaw_motor_single_round_angle;
+    float yaw_small_rel_angle; // 小yaw相对大yaw载体的偏角(rad),符号恒为"枪管沿DM正方向偏为负"(归中环负反馈稳定所决定,与大yaw单圈角约定相反),robot_cmd叠加进offset_angle时取反
 } Gimbal_Upload_Data_s;
 
 typedef struct
