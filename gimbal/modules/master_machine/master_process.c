@@ -149,18 +149,18 @@ static uint8_t parse_idx;                  // payload已接收字节数
 
 /**
  * @brief 帧解析完成处理:0x02帧换算到云台闭环帧写入recv_data
- *        yaw参考闭环帧 = DIR_YAW_SMALL × target_yaw(°) (IMU YawTotalAngle帧,反馈=DIR×原始角)
- *        pitch闭环ref = -IMU原始pitch,视觉target_pitch=-期望原始pitch → ref=DIR_PITCH×(-target_pitch)
+ *        IMU/云台闭环帧已统一为规范右手系(yaw俯视逆时针+、pitch抬头+),视觉端同为右手系,
+ *        故目标角/角速度直接×DEG2RAD转rad即可
  */
 static void VisionCmdResolve(void)
 {
     DaemonReload(vision_daemon_instance);
     recv_data.online = 1;
     recv_data.distance = vision_cmd_frame.data.distance;
-    recv_data.ref_yaw_v = VISION_TARGET_DIR_YAW * GYRO2GIMBAL_DIR_YAW_SMALL * vision_cmd_frame.data.ref_yaw_v * DEG2RAD;
-    recv_data.ref_pitch_v = VISION_TARGET_DIR_PITCH * GYRO2GIMBAL_DIR_PITCH * (-vision_cmd_frame.data.ref_pitch_v) * DEG2RAD;
-    recv_data.yaw = VISION_TARGET_DIR_YAW * GYRO2GIMBAL_DIR_YAW_SMALL * vision_cmd_frame.data.target_yaw * DEG2RAD;
-    recv_data.pitch = VISION_TARGET_DIR_PITCH * GYRO2GIMBAL_DIR_PITCH * (-vision_cmd_frame.data.target_pitch) * DEG2RAD;
+    recv_data.ref_yaw_v = vision_cmd_frame.data.ref_yaw_v * DEG2RAD;
+    recv_data.ref_pitch_v = vision_cmd_frame.data.ref_pitch_v * DEG2RAD;
+    recv_data.yaw = vision_cmd_frame.data.target_yaw * DEG2RAD;
+    recv_data.pitch = vision_cmd_frame.data.target_pitch * DEG2RAD;
     recv_data.fire_mode = vision_cmd_frame.data.fire_advice ? AUTO_FIRE : NO_FIRE;
     /* 无解(距离<0)视为无目标,恢复手动控制;有解即处于收敛瞄准状态 */
     recv_data.target_state =

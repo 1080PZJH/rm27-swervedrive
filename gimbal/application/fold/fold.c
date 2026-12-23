@@ -27,17 +27,8 @@ static float fold_ref_up;     // 展开位置参考(rad,动态标定)
 static float fold_ref_down;   // 折叠位置参考(rad,动态标定)
 static uint8_t fold_ref_cali; // 参考是否已完成标定(收到首帧有效反馈后置1)
 
-// EmberProbe调试镜像变量:堆指针(fold_motor)无法被采样工具解引用,电机/PID数据镜像到volatile静态变量供在线观察;
-// PID参数由FoldTask每周期写回电机,EmberProbe修改镜像后下一周期生效,实现在线调参
-static volatile float dbg_fold_target;    // 斜坡轨迹目标角(rad,FOLD_UP/DOWN_ANGLE,停机时保持最后值)
-static volatile float dbg_fold_ref_now;   // 当前下发参考(rad,斜坡中间值)
-static volatile float dbg_fold_angle;     // 电机position反馈(rad)
-static volatile float dbg_fold_speed;     // 电机velocity反馈(rad/s)
-static volatile float dbg_fold_angle_out; // 角度环PID输出(=力矩指令,N·m)
-static volatile float dbg_fold_torque;    // 电机实际力矩反馈(N·m)
-static volatile Motor_Working_Type_e dbg_fold_stop; // 使能状态
-static volatile float dbg_fold_angle_kp, dbg_fold_angle_ki, dbg_fold_angle_kd; // 角度环PID增益
-static volatile float dbg_fold_angle_maxout, dbg_fold_angle_ilim;              // 角度环输出限幅/积分限幅
+// EmberProbe调试镜像结构体定义见fold.h
+volatile FoldDbg_s dbg_fold;
 
 void FoldInit()
 {
@@ -69,12 +60,12 @@ void FoldInit()
     fold_motor = DMMotorInit(&fold_config);
 
     // PID参数镜像读入初值,此后以镜像为准(FoldTask每周期写回电机实例)
-    dbg_fold_angle_kp = fold_motor->angle_PID.Kp;
-    dbg_fold_angle_ki = fold_motor->angle_PID.Ki;
-    dbg_fold_angle_kd = fold_motor->angle_PID.Kd;
-    dbg_fold_angle_maxout = fold_motor->angle_PID.MaxOut;
-    dbg_fold_angle_ilim = fold_motor->angle_PID.IntegralLimit;
-    dbg_fold_target = 0.0f; // 目标角初值,标定完成后由FoldTask更新
+    dbg_fold.kp = fold_motor->angle_PID.Kp;
+    dbg_fold.ki = fold_motor->angle_PID.Ki;
+    dbg_fold.kd = fold_motor->angle_PID.Kd;
+    dbg_fold.mo = fold_motor->angle_PID.MaxOut;
+    dbg_fold.il = fold_motor->angle_PID.IntegralLimit;
+    dbg_fold.target = 0.0f; // 目标角初值,标定完成后由FoldTask更新
 
     fold_sub = SubRegister("fold_cmd", sizeof(Fold_Ctrl_Cmd_s));
     fold_pub = PubRegister("fold_feed", sizeof(Fold_Upload_Data_s));
@@ -134,12 +125,12 @@ void FoldTask()
         break;
     case FOLD_UP: // 展开
         target = fold_ref_up;
-        dbg_fold_target = target;
+        dbg_fold.target = target;
         motor_enable = 1;
         break;
     case FOLD_DOWN: // 折叠
         target = fold_ref_down;
-        dbg_fold_target = target;
+        dbg_fold.target = target;
         motor_enable = 1;
         break;
     default:
@@ -181,17 +172,17 @@ void FoldTask()
     }
 
     // 更新调试镜像变量(停机时也刷新,便于观察停机过程中的反馈)
-    dbg_fold_ref_now = fold_ref_now;
-    dbg_fold_angle = fold_motor->measure.position;
-    dbg_fold_speed = fold_motor->measure.velocity;
-    dbg_fold_angle_out = fold_motor->angle_PID.Output;
-    dbg_fold_torque = fold_motor->measure.torque;
-    dbg_fold_stop = fold_motor->stop_flag;
+    dbg_fold.ref = fold_ref_now;
+    dbg_fold.ang = fold_motor->measure.position;
+    dbg_fold.spd = fold_motor->measure.velocity;
+    dbg_fold.aout = fold_motor->angle_PID.Output;
+    dbg_fold.tq = fold_motor->measure.torque;
+    dbg_fold.stop = fold_motor->stop_flag;
 
     // PID参数写回:EmberProbe修改镜像值后,下一控制周期生效
-    fold_motor->angle_PID.Kp = dbg_fold_angle_kp;
-    fold_motor->angle_PID.Ki = dbg_fold_angle_ki;
-    fold_motor->angle_PID.Kd = dbg_fold_angle_kd;
-    fold_motor->angle_PID.MaxOut = dbg_fold_angle_maxout;
-    fold_motor->angle_PID.IntegralLimit = dbg_fold_angle_ilim;
+    fold_motor->angle_PID.Kp = dbg_fold.kp;
+    fold_motor->angle_PID.Ki = dbg_fold.ki;
+    fold_motor->angle_PID.Kd = dbg_fold.kd;
+    fold_motor->angle_PID.MaxOut = dbg_fold.mo;
+    fold_motor->angle_PID.IntegralLimit = dbg_fold.il;
 }

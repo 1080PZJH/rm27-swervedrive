@@ -1,6 +1,91 @@
 #ifndef GIMBAL_H
 #define GIMBAL_H
 
+#include "bsp_can.h"
+#include "motor_def.h"
+
+// EmberProbe调试镜像:堆指针(pitch_motor/gimba_IMU_data)无法被采样工具解引用,
+// 所有镜像集中到静态结构体dbg,EmberProbe添加dbg一个变量即可连续读取全部成员(减少读取次数),
+// 成员名用缩写避免显示不全;角度/误差用度、角速度用rad/s,便于观察
+typedef struct
+{
+    float kp, ki, kd, mo, il; // PID增益/输出限幅/积分限幅
+} DbgPid_s;
+
+typedef struct
+{
+    DbgPid_s ang, spd;
+} DbgPidSet_s;
+
+typedef struct
+{
+    DbgPidSet_s m, a; // 手控/自瞄两套
+} DbgPidDual_s;
+
+typedef struct
+{
+    float ref;   // 角度环参考(度)
+    float gyro;  // IMU Gyro[0](rad/s)
+    float out;   // 速度环PID输出(力矩指令)
+    float tq;    // 电机实际力矩反馈
+    float err;   // 速度环误差(°/s)
+    float it;    // 速度环积分项
+    float ang;   // IMU Pitch(度)
+    float aerr;  // 角度环误差(度)
+    float aout;  // 角度环输出(=速度环参考,rad/s)
+    float ffk;   // 重力前馈增益(N·m),在线可调,静止时调到out均值≈0
+    float ff;    // 重力前馈实际输出力矩(N·m)
+    Motor_Working_Type_e stop; // 使能状态
+    DbgPidDual_s pid;
+} DbgPitch_s;
+
+typedef struct
+{
+    float ref;   // 角度环参考(=偏角死区钳位后的归中目标偏角,rad)
+    float gyro;  // IMU Gyro[2](rad/s),仅观察用;速度环反馈是DM编码器velocity
+    float fdb;   // 速度环速度反馈(=DM编码器velocity,rad/s)
+    float out;   // 速度环输出(力矩指令,N·m)
+    float gz;    // 底盘回传自旋角速度(rad/s,仅ROTATE模式透传)
+    float sff;   // 自旋前馈实际叠加值(rad/s)
+    float ang;   // IMU YawTotalAngle(rad),仅观察用
+    float rel;   // 小yaw编码器相对偏角(rad),归中环角度反馈
+    float ff;    // 大yaw力矩前馈到小yaw输出的电压值
+    float ffk;   // 前馈系数(电压/N·m),0起调,在线整定
+    float aout;  // 角度环输出(=速度参考,rad/s)
+    float cur;   // 实际力矩反馈(N·m)
+    float cref;  // 归中参考(偏角死区钳位,rad)
+    Motor_Working_Type_e stop; // 使能状态
+    DbgPidSet_s pid;
+} DbgYawBig_s;
+
+typedef struct
+{
+    float ref;   // 角度环参考(度)
+    float ang;   // IMU多圈角(度)
+    float aerr;  // 角度环误差(度)=ref-ang
+    float gyro;  // IMU角速度(rad/s,低通滤波后,速度环实际反馈)
+    float graw;  // IMU角速度原始值(rad/s,未滤波)
+    float aout;  // 角度环输出(=速度参考,rad/s)
+    float out;   // 速度环输出(电压指令,上限20000)
+    float it;    // 速度环积分项(观察静摩擦突破:憋住时持续增长,起步后回落)
+    float ecd;   // 小yaw编码器原始值(0~8191),用于标定YAW_SMALL_CENTER_ECD
+    float ff;    // 实际叠加到速度环参考的角速度前馈(rad/s)
+    float ffk;   // 角速度前馈系数(0起调,0=关闭),在线整定
+    float lpfk;  // 参考微分低通系数(0.3≈13.6Hz)
+    float lim;   // 参考微分限幅(rad/s),防换目标阶跃尖峰
+    float glpfk; // 角速度反馈一阶低通系数(0.3≈68Hz)
+    DbgPidDual_s pid;
+} DbgYawSmall_s;
+
+typedef struct
+{
+    DbgPitch_s p;
+    DbgYawBig_s yb;
+    DbgYawSmall_s ys;
+} Dbg_s;
+
+extern volatile Dbg_s dbg;
+
 /**
  * @brief 初始化云台,会被RobotInit()调用
  * 
@@ -24,5 +109,26 @@ void GimbalFeedbackUpdate();
  *        须在MotorControlTask()(DMMotorControl)之后调用,否则使用上一拍数据
  */
 void GimbalFeedforwardUpdate();
+
+/**
+ * @brief 大yaw归中环反馈与参考更新:小yaw编码器偏角→rad,按偏角死区钳位
+ * @return 大yaw归中环角度参考(rad)
+ */
+float YawBigCenterRefUpdate(void);
+
+/**
+ * @brief 小yaw角速度前馈更新(自瞄直通视觉目标角速度,手动用参考数值微分+限幅+低通)
+ */
+void YawSmallSpeedFFUpdate(void);
+
+/**
+ * @brief 云台回传反馈数据更新(IMU姿态+大yaw连续角折算0~360°单圈角)
+ */
+void GimbalFeedbackDataUpdate(void);
+
+/**
+ * @brief 小yaw/pitch PID参数写回:手控/自瞄两套按vision_aim逐周期选择,切换沿清积分项
+ */
+void GimbalPIDApply(void);
 
 #endif // GIMBAL_H

@@ -71,6 +71,8 @@ static void VisionAimApply()
     // 视觉目标角为绝对参考(云台闭环帧),叠加目标角速度前馈(200Hz积分)跟踪机动目标
     gimbal_cmd_send.yaw_small = vision_recv_data->yaw + vision_recv_data->ref_yaw_v * CMD_DT;
     gimbal_cmd_send.pitch = vision_recv_data->pitch + vision_recv_data->ref_pitch_v * CMD_DT;
+    // 视觉目标角速度直通给小yaw速度前馈(替代参考数值微分):干净、无微分噪声与一拍延迟
+    gimbal_cmd_send.yaw_small_speed_ff = vision_recv_data->ref_yaw_v;
     // 开火:视觉建议开火→固定射频连发;无建议则停弹(摩擦轮保持)
     if (vision_recv_data->fire_mode == AUTO_FIRE)
     {
@@ -91,7 +93,7 @@ static void VisionFeedAndSend()
     if (ins_attitude == NULL)
         ins_attitude = INS_Init(); // GimbalInit已初始化INS,此处仅获取数据指针,不会重复初始化
     VisionSetFlag(chassis_fetch_data.enemy_color, VISION_MODE_AIM, chassis_fetch_data.bullet_speed);
-    // IMU姿态角反馈为度(×0.0174533转rad),Gyro本身是rad/s无需转换
+    // IMU已在INS输出端归一为规范右手系(与视觉端同向),直接发送;姿态角为度×0.0174533转rad,Gyro为rad/s
     VisionSetAltitude(ins_attitude->YawTotalAngle * VISION_DEG2RAD,
                       ins_attitude->Pitch * VISION_DEG2RAD,
                       ins_attitude->Roll * VISION_DEG2RAD);
@@ -207,9 +209,9 @@ static void RemoteControlSet()
     {
         // 摇杆速率(rad/s)/200Hz=每周期增量,须与各轴角度环MaxOut匹配
         if ((float)rc_data[TEMP].rc.rocker_l_ > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l_ < -ROCK_DEADBAND)
-            gimbal_cmd_send.yaw_small += (15.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f; // 小yaw:满杆10rad/s,与MaxOut一致;大yaw由偏角归中环自动跟随
+            gimbal_cmd_send.yaw_small -= (15.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l_ / 660.0f; // 小yaw:满杆15rad/s,与MaxOut一致;规范帧逆时针为正,摇杆右推(正值)=顺时针=yaw减小;大yaw由偏角归中环自动跟随
         if ((float)rc_data[TEMP].rc.rocker_l1 > ROCK_DEADBAND || (float)rc_data[TEMP].rc.rocker_l1 < -ROCK_DEADBAND)
-            gimbal_cmd_send.pitch -= (3.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l1 / 660.0f;      // pitch:满杆3rad/s,与MaxOut一致
+            gimbal_cmd_send.pitch  += (3.0f / 200.0f) * (float)rc_data[TEMP].rc.rocker_l1 / 660.0f;      // pitch:满杆3rad/s,与MaxOut一致
     }
     
     // 云台软件限位已移至RobotCMDTask:用pitch电机position反馈做超限判断(遥控器/键鼠两条路径统一覆盖)
@@ -258,7 +260,7 @@ static void MouseKeySet()
     chassis_cmd_send.vx = rc_data[TEMP].key[KEY_PRESS].w * 300 - rc_data[TEMP].key[KEY_PRESS].s * 300; // 系数待测
     chassis_cmd_send.vy = rc_data[TEMP].key[KEY_PRESS].s * 300 - rc_data[TEMP].key[KEY_PRESS].d * 300;
 
-    gimbal_cmd_send.yaw_small += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测,大yaw由偏角归中环自动跟随
+    gimbal_cmd_send.yaw_small -= (float)rc_data[TEMP].mouse.x / 660 * 10; // 规范帧逆时针为正,鼠标右移(正值)=顺时针=yaw减小;大yaw由偏角归中环自动跟随
     gimbal_cmd_send.pitch += (float)rc_data[TEMP].mouse.y / 660 * 10;
 
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_Z] % 3) // Z键设置弹速
@@ -422,12 +424,12 @@ static void EmergencyHandler()
 }
 
 /**
- * @brief pitch软件限位:阈值用IMU原始Pitch(dbg_pitch_angle,度)标定,ref在闭环帧(=-raw),
- *        故raw窗口取反即为ref窗口;参考被刚度钳位,过限时角度环产生回推力矩,反向打杆立即恢复
+ * @brief pitch软件限位:阈值用规范IMU Pitch(dbg_pitch_angle,度,抬头为正)标定,参考与反馈同帧,
+ *        直接按[PITCH_LIMIT_DOWN_DEG, PITCH_LIMIT_UP_DEG]钳位;过限时角度环产生回推力矩,反向打杆立即恢复
  */
 static void PitchSoftLimit()
 {
-    LIMIT_MIN_MAX(gimbal_cmd_send.pitch, -PITCH_RAW_MAX * 0.0174532925f, -PITCH_RAW_MIN * 0.0174532925f);
+    LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_LIMIT_DOWN_DEG * 0.0174532925f, PITCH_LIMIT_UP_DEG * 0.0174532925f);
 }
 
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
@@ -480,6 +482,7 @@ void RobotCMDTask()
         last_mode = cur_mode;
     }
     gimbal_cmd_send.vision_aim = 0; // 每周期先清自瞄接管标志,视觉接管时由VisionAimApply置1
+    gimbal_cmd_send.yaw_small_speed_ff = 0.0f; // 每周期先清视觉速度前馈,自瞄接管时由VisionAimApply填ref_yaw_v
     if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
         RemoteControlSet();
     else if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[中],键鼠控制(原[上]档位改作折叠切换)

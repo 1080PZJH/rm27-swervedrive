@@ -12,6 +12,7 @@
  ******************************************************************************
  */
 #include "ins_task.h"
+#include "robot_def.h"
 #include "controller.h"
 #include "QuaternionEKF.h"
 #include "spi.h"
@@ -163,10 +164,16 @@ void INS_Task(void)
         }
         BodyFrameToEarthFrame(INS.MotionAccel_b, INS.MotionAccel_n, INS.q); // 转换回导航系n
 
-        INS.Yaw = QEKF_INS.Yaw;
-        INS.Pitch = QEKF_INS.Pitch;
-        INS.Roll = QEKF_INS.Roll;
-        INS.YawTotalAngle = QEKF_INS.YawTotalAngle;
+        // 输出符号归一化(robot_def.h的IMU_SIGN_*):统一输出规范右手系(FLU),
+        // 只在EKF之后翻转输出量,不翻转送EKF的原始Gyro(否则四元数积分轴系与加速度计不一致);
+        // 下一周期开头INS.Gyro会重新从BMI088原始数据覆盖
+        INS.Gyro[X] = IMU_SIGN_GX * INS.Gyro[X];
+        INS.Gyro[Y] = IMU_SIGN_GY * INS.Gyro[Y];
+        INS.Gyro[Z] = IMU_SIGN_GZ * INS.Gyro[Z];
+        INS.Yaw = IMU_SIGN_YAW * QEKF_INS.Yaw;
+        INS.Pitch = IMU_SIGN_PITCH * QEKF_INS.Pitch;
+        INS.Roll = IMU_SIGN_ROLL * QEKF_INS.Roll;
+        INS.YawTotalAngle = IMU_SIGN_YAW * QEKF_INS.YawTotalAngle;
 
         VisionSetAltitude(INS.Yaw, INS.Pitch, INS.Roll);
     }

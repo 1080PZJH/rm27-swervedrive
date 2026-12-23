@@ -27,38 +27,37 @@
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数(大yaw为DM4310,1:1直驱无减速,反馈为弧度制position(±12.5rad多圈),电机轴=输出轴,单圈角度在gimbal.c归一化到0-360°)
 #define YAW_CHASSIS_ALIGN_RAD (2.8418f) // 云台指向车头时DM4310的position读数(rad,1:1下电机轴读数即输出轴角度);拆除皮带后机械零位可能移动,按"枪管对车头姿态上电、offset_angle≈0"重新核对
-#define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时的电机编码器值(6020模板保留,当前未使用;pitch实际用IMU反馈,软件限位见PITCH_ANGLE_MAX/MIN)
-#define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
-#define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 // 发射参数
 #define ONE_BULLET_DELTA_ANGLE 45    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
 #define REDUCTION_RATIO_LOADER 36.0f // 2006拨盘电机的减速比,英雄需要修改为3508的19.0f
-#define NUM_PER_CIRCLE 8            // 拨盘一圈的装载量
+#define NUM_PER_CIRCLE 8             // 拨盘一圈的装载量
 // 机器人底盘修改的参数,单位为mm(毫米)
-#define WHEEL_BASE 427              // 纵向轴距(前进后退方向)
-#define TRACK_WIDTH 427             // 横向轮距(左右平移方向)
-#define CENTER_GIMBAL_OFFSET_X 0    // 云台旋转中心距底盘几何中心的距离,前后方向,云台位于正中心时默认设为0
-#define CENTER_GIMBAL_OFFSET_Y 0    // 云台旋转中心距底盘几何中心的距离,左右方向,云台位于正中心时默认设为0
-#define RADIUS_WHEEL 55            // 轮子半径(mm,若此处填的是直径,下面的WHEEL_RADIUS_M需再除2)
+#define WHEEL_BASE 427               // 纵向轴距(前进后退方向)
+#define TRACK_WIDTH 427              // 横向轮距(左右平移方向)
+#define CENTER_GIMBAL_OFFSET_X 0     // 云台旋转中心距底盘几何中心的距离,前后方向,云台位于正中心时默认设为0
+#define CENTER_GIMBAL_OFFSET_Y 0     // 云台旋转中心距底盘几何中心的距离,左右方向,云台位于正中心时默认设为0
+#define RADIUS_WHEEL 55              // 轮子半径(mm,若此处填的是直径,下面的WHEEL_RADIUS_M需再除2)
 /* 3508去减速箱+自制减速箱,编码器量测的是转子速度,故需按减速比换算到输出轴 */
-#define REDUCTION_RATIO_WHEEL 15.8f // 驱动轮减速比(自制减速箱)
-#define REDUCTION_RATIO_STEER 8.0f  // 舵向电机减速比(自制减速箱),MA600装在输出轴上量绝对角
+#define REDUCTION_RATIO_WHEEL 15.8f  // 驱动轮减速比(自制减速箱)
+#define REDUCTION_RATIO_STEER 8.0f   // 舵向电机减速比(自制减速箱),MA600装在输出轴上量绝对角
 
 /* 步骤0:底盘控制量全链路统一单位 vx/vy为m/s,wz为rad/s,轮电机参考为转子rad/s(与speed_aps同量纲) */
 #define MAX_CHASSIS_V_MPS 3.5f    // 摇杆满杆/键盘单键对应的最大平移速度
 #define MAX_CHASSIS_WZ_RADPS 4.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
 #define CHASSIS_FOLLOW_WZ_KP 2.0f // 跟随模式增益:wz = -K * offset_rad * |offset_rad|
 
-#define GYRO2GIMBAL_DIR_YAW_BIG -1 // 大yaw的陀螺仪方向系数,1为相同,-1为相反(实测反馈符号反向后修正)
-#define GYRO2GIMBAL_DIR_PITCH   -1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
-#define GYRO2GIMBAL_DIR_ROLL    -1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
-
-#define GYRO2GIMBAL_DIR_YAW_SMALL 1 // 小yaw的陀螺仪方向系数:若正反馈飞转(枪管持续加速转走)则改为-1,与大yaw独立验证
-
-/* 视觉目标角方向系数:自瞄方向反了改这里,只作用于视觉换算(master_process),与反馈方向系数独立,不影响手动模式
- * 注意不要去翻GYRO2GIMBAL_DIR_*:那两个同时用于云台反馈换算(gimbal.c),翻了会正反馈飞转 */
-#define VISION_TARGET_DIR_YAW   -1 // 自瞄水平方向反了(往目标相反方向转)→改-1
-#define VISION_TARGET_DIR_PITCH 1 // 自瞄俯仰方向反了(该抬头时低头)→改-1
+/* IMU输出符号归一化:在ins_task.c的INS_Task输出端统一乘以这些系数,INS输出即为规范右手系(FLU:X前 Y左 Z上),
+ * 下游(gimbal.c/robot_cmd.c/master_process.c)直接使用,不再各自乘±1;换IMU安装方式只改这里。
+ * 规范定义:yaw俯视逆时针为正、pitch抬头为正、roll右侧向下为正,Gyro与欧拉角同帧同向。
+ * 当前BMI088安装方向(相对枪管绕竖直轴转180°)实测:yaw已逆时针为正,pitch/roll及俯仰滚转角速度反号。
+ * 验证方法:上电零力手掰枪管,看dbg_pitch_angle/dbg_yaw_small_angle(均已是规范帧):
+ *   抬头→Pitch增大;俯视逆时针(左转)→YawTotalAngle增大;右侧下倾→Roll增大;对应轴角速度同号变化 */
+#define IMU_SIGN_YAW    1  // Yaw/YawTotalAngle方向
+#define IMU_SIGN_PITCH  1 // Pitch方向(抬头为正)
+#define IMU_SIGN_ROLL  -1 // Roll方向(右侧向下为正)
+#define IMU_SIGN_GX     1 // Gyro[0]方向(pitch轴角速度,抬头为正)
+#define IMU_SIGN_GY    -1 // Gyro[1]方向(roll轴角速度,右侧向下为正)
+#define IMU_SIGN_GZ     1  // Gyro[2]方向(yaw轴角速度,俯视逆时针为正)
 
 /* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考=偏角的死区钳位:死区内跟随不出力,小yaw偏角超死区才拉回边界归中 */
 /* 小yaw机械左右限位编码器值(0~8191):手动把枪管顶到左/右机械挡块,分别按dbg_yaw_small_ecd读数填入;
@@ -70,26 +69,25 @@
                                (YAW_SMALL_LIMIT_LEFT_ECD - YAW_SMALL_LIMIT_RIGHT_ECD) < -4096) ? \
                               (((YAW_SMALL_LIMIT_LEFT_ECD + YAW_SMALL_LIMIT_RIGHT_ECD + 8192) / 2) % 8192) : \
                               ((YAW_SMALL_LIMIT_LEFT_ECD + YAW_SMALL_LIMIT_RIGHT_ECD) / 2))
-#define YAW_BIG_REL2GIMBAL_DIR -1 // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
-#define YAW_BIG_CENTER_DEADZONE (4.0f) // 度,大yaw归中死区:|小yaw偏角|小于此值大yaw不出归中力矩(仅速度环阻尼保持),超过才拉回死区边界;须远小于小yaw机械行程
+#define YAW_BIG_REL2GIMBAL_DIR -1           // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
+#define YAW_BIG_CENTER_DEADZONE (1.5f)      // 度,大yaw归中死区:|小yaw偏角|小于此值大yaw不出归中力矩(仅速度环阻尼保持),超过才拉回死区边界;须远小于小yaw机械行程
 #define YAW_BIG_CENTER_DEADZONE_AIM (35.0f) // 度,自瞄接管时的大yaw归中死区:自瞄时小yaw由视觉世界系闭环,大yaw无需频繁跟随归中,死区可放宽以减少大yaw抖动;按实际调参修改
 
-// pitch软限位(IMU原始Pitch,度,dbg_pitch_angle直接可读,跨上电有效):raw窗口[PITCH_RAW_MIN,PITCH_RAW_MAX],
-// 代码内取反到闭环帧(ref=-raw);实测方向:下挡块raw为正,上挡块为负
-#define PITCH_RAW_MIN (-6.0f) // 上方向有机械挡块(raw≈-32.2),留2°余量
-#define PITCH_RAW_MAX (30.2f)   // 下方向无机械挡块,9.2为期望的软件限位值(防止枪管下压过低)
+// pitch软限位(规范IMU Pitch,度,抬头为正,dbg_pitch_angle直接可读,跨上电有效)
+#define PITCH_LIMIT_UP_DEG   (30.f)   // 抬头上限
+#define PITCH_LIMIT_DOWN_DEG (-7.f) // 低头下限
 
 // 折叠机构参数(电机角度闭环;实测DM上电时以"单圈绝对角"初始化读数,会话内多圈累计,
 // 上电锚点随上电位姿整体平移约一圈(展开位上电:展开-2.08/折叠-4.2;折叠位上电:折叠+2.0/展开+4.07),
 // 故两个目标角不能写死,由fold.c在上电首帧反馈时按锚点识别上电位姿并动态标定)
-#define FOLD_BOOT_UP_POS   (2.05558f) // 展开位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
-#define FOLD_BOOT_DOWN_POS (-0.20161f)   // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+#define FOLD_BOOT_UP_POS   (2.05558f)  // 展开位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+#define FOLD_BOOT_DOWN_POS (-0.20161f) // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
 // 折叠行程由两个上电锚点直接推得,锚点重测后自动更新,保证一致性:
 // 锚点差=行程-2πk(两锚点跨过单圈回绕边界时k=1,差为负);行程恒为正且<π,差为负则加2π还原
 #define FOLD_TRAVEL_RAD ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) < 0 ? \
                          ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) + 6.28319f) : \
                          (FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS))
-#define FOLD_SPEED_RADPS 3.0f     // 折叠/展开过程fold电机角速度(rad/s),匀速斜坡限速;过大pitch闭环来不及补偿,云台无法保持水平
+#define FOLD_SPEED_RADPS 3.0f // 折叠/展开过程fold电机角速度(rad/s),匀速斜坡限速;过大pitch闭环来不及补偿,云台无法保持水平
 
 // 检查是否出现主控板定义冲突,只允许一个开发板定义存在,否则编译会自动报错
 #if (defined(ONE_BOARD) && defined(CHASSIS_BOARD)) || \
@@ -209,6 +207,7 @@ typedef struct
     float yaw_small;    // 小yaw角度参考(rad),IMU世界系角度闭环;大yaw由偏角归中环自行跟随,无参考
     float chassis_gz;   // 底盘自旋角速度(rad/s,底盘IMU Gyro[2]),仅CHASSIS_ROTATE模式非零,大yaw速度参考前馈用
     float pitch_torque; // DMpitch电机扭矩
+    float yaw_small_speed_ff; // 小yaw角速度前馈(rad/s,闭环帧),自瞄接管时由视觉ref_yaw_v直通,替代参考数值微分
 
     uint8_t vision_aim; // 视觉自瞄接管标志:1=自瞄接管云台(大yaw归中死区切换为YAW_BIG_CENTER_DEADZONE_AIM),0=手动
     gimbal_mode_e gimbal_mode;

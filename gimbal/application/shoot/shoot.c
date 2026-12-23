@@ -21,29 +21,8 @@ static float hibernate_time = 0, dead_time = 0;
    DJIMotor速度单位为deg/s, 1rpm = 360deg/60s = 6deg/s */
 #define FRICTION_RPM_2_APS(rpm) ((rpm) * 6.0f)
 
-/* 调试镜像变量(volatile,可被调试器/EmberProbe在线读写),风格同gimbal.c */
-// cmd下发的状态镜像(枚举值转float,Watch窗口直接观察)
-static volatile float dbg_shoot_mode, dbg_friction_mode, dbg_load_mode;
-static volatile float dbg_bullet_speed, dbg_shoot_rate;
-// 摩擦轮运行镜像
-static volatile float dbg_friction_ref;                                      // 速度参考(angle per sec)
-static volatile float dbg_friction_l_speed, dbg_friction_r_speed;            // 实际角速度(度/秒)
-static volatile float dbg_friction_output;                                   // 速度环输出
-static volatile float dbg_friction_stop;                                     // 使能状态
-// 拨盘运行镜像
-static volatile float dbg_loader_ref;              // 最外层闭环参考(速度环:deg/s,角度环:deg)
-static volatile float dbg_loader_speed;            // 实际角速度(度/秒)
-static volatile float dbg_loader_total_angle;      // 多圈总角度(度)
-static volatile float dbg_loader_output;           // 速度环输出
-static volatile float dbg_loader_stop;             // 使能状态
-// 摩擦轮速度环PID参数镜像(在线整定)
-static volatile float dbg_friction_speed_kp, dbg_friction_speed_ki, dbg_friction_speed_kd;
-static volatile float dbg_friction_speed_maxout, dbg_friction_speed_ilim;
-// 拨盘PID参数镜像(在线整定)
-static volatile float dbg_loader_speed_kp, dbg_loader_speed_ki, dbg_loader_speed_kd;
-static volatile float dbg_loader_speed_maxout, dbg_loader_speed_ilim;
-static volatile float dbg_loader_angle_kp, dbg_loader_angle_ki, dbg_loader_angle_kd;
-static volatile float dbg_loader_angle_maxout;
+// EmberProbe调试镜像结构体定义见shoot.h
+volatile ShootDbg_s dbg_shoot;
 
 /* ---------------- 卡弹检测有限状态机 ----------------
    外层卡弹状态机内嵌发射机构控制状态机:
@@ -71,9 +50,7 @@ static volatile float jam_suspect_time = 300;                            // 嫌�
 static volatile float jam_reverse_speed = 10800;                         // 反转退弹速度(deg/s),源代码Strumming(-1800rpm)×6换算
 static volatile float jam_process_time = 200;                            // 处理态持续时间阈值(ms)
 
-// 卡弹调试镜像
-static volatile float dbg_jam_state;      // 当前状态(0常规/1嫌疑/2确认/3处理)
-static volatile float dbg_loader_current; // 拨盘转矩电流(A)
+// 卡弹调试镜像已合并到dbg_shoot.jam / dbg_shoot.ld.cur
 
 void ShootInit()
 {
@@ -158,20 +135,20 @@ void ShootInit()
     loader = DJIMotorInit(&loader_config);
 
     // 调试镜像初始化(上电后可通过EmberProbe修改镜像值,下个控制周期生效)
-    dbg_friction_speed_kp = friction_l->motor_controller.speed_PID.Kp;
-    dbg_friction_speed_ki = friction_l->motor_controller.speed_PID.Ki;
-    dbg_friction_speed_kd = friction_l->motor_controller.speed_PID.Kd;
-    dbg_friction_speed_maxout = friction_l->motor_controller.speed_PID.MaxOut;
-    dbg_friction_speed_ilim = friction_l->motor_controller.speed_PID.IntegralLimit;
-    dbg_loader_speed_kp = loader->motor_controller.speed_PID.Kp;
-    dbg_loader_speed_ki = loader->motor_controller.speed_PID.Ki;
-    dbg_loader_speed_kd = loader->motor_controller.speed_PID.Kd;
-    dbg_loader_speed_maxout = loader->motor_controller.speed_PID.MaxOut;
-    dbg_loader_speed_ilim = loader->motor_controller.speed_PID.IntegralLimit;
-    dbg_loader_angle_kp = loader->motor_controller.angle_PID.Kp;
-    dbg_loader_angle_ki = loader->motor_controller.angle_PID.Ki;
-    dbg_loader_angle_kd = loader->motor_controller.angle_PID.Kd;
-    dbg_loader_angle_maxout = loader->motor_controller.angle_PID.MaxOut;
+    dbg_shoot.fr.spd.kp = friction_l->motor_controller.speed_PID.Kp;
+    dbg_shoot.fr.spd.ki = friction_l->motor_controller.speed_PID.Ki;
+    dbg_shoot.fr.spd.kd = friction_l->motor_controller.speed_PID.Kd;
+    dbg_shoot.fr.spd.mo = friction_l->motor_controller.speed_PID.MaxOut;
+    dbg_shoot.fr.spd.il = friction_l->motor_controller.speed_PID.IntegralLimit;
+    dbg_shoot.ld.spd_pid.kp = loader->motor_controller.speed_PID.Kp;
+    dbg_shoot.ld.spd_pid.ki = loader->motor_controller.speed_PID.Ki;
+    dbg_shoot.ld.spd_pid.kd = loader->motor_controller.speed_PID.Kd;
+    dbg_shoot.ld.spd_pid.mo = loader->motor_controller.speed_PID.MaxOut;
+    dbg_shoot.ld.spd_pid.il = loader->motor_controller.speed_PID.IntegralLimit;
+    dbg_shoot.ld.ang_pid.kp = loader->motor_controller.angle_PID.Kp;
+    dbg_shoot.ld.ang_pid.ki = loader->motor_controller.angle_PID.Ki;
+    dbg_shoot.ld.ang_pid.kd = loader->motor_controller.angle_PID.Kd;
+    dbg_shoot.ld.ang_pid.mo = loader->motor_controller.angle_PID.MaxOut;
 
     shoot_pub = PubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
     shoot_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
@@ -187,8 +164,8 @@ static void JamFSMUpdate()
     if (shoot_cmd_recv.shoot_mode == SHOOT_OFF)
     {
         jam_state = JAM_NORMAL;
-        dbg_jam_state = (float)jam_state;
-        dbg_loader_current = current_a;
+        dbg_shoot.jam = (float)jam_state;
+        dbg_shoot.ld.cur = current_a;
         return;
     }
 
@@ -228,8 +205,8 @@ static void JamFSMUpdate()
         break;
     }
 
-    dbg_jam_state = (float)jam_state;
-    dbg_loader_current = current_a;
+    dbg_shoot.jam = (float)jam_state;
+    dbg_shoot.ld.cur = current_a;
 }
 
 /* 机器人发射机构控制核心任务 */
@@ -344,37 +321,37 @@ void ShootTask()
     }
 
     // 调试镜像更新
-    dbg_shoot_mode = (float)shoot_cmd_recv.shoot_mode;
-    dbg_friction_mode = (float)shoot_cmd_recv.friction_mode;
-    dbg_load_mode = (float)shoot_cmd_recv.load_mode;
-    dbg_bullet_speed = (float)shoot_cmd_recv.bullet_speed;
-    dbg_shoot_rate = shoot_cmd_recv.shoot_rate;
-    dbg_friction_ref = friction_l->motor_controller.pid_ref;
-    dbg_friction_l_speed = friction_l->measure.speed_aps;
-    dbg_friction_r_speed = friction_r->measure.speed_aps;
-    dbg_friction_output = friction_l->motor_controller.speed_PID.Output;
-    dbg_friction_stop = (float)friction_l->stop_flag;
-    dbg_loader_ref = loader->motor_controller.pid_ref;
-    dbg_loader_speed = loader->measure.speed_aps;
-    dbg_loader_total_angle = loader->measure.total_angle;
-    dbg_loader_output = loader->motor_controller.speed_PID.Output;
-    dbg_loader_stop = (float)loader->stop_flag;
+    dbg_shoot.mode = (float)shoot_cmd_recv.shoot_mode;
+    dbg_shoot.fmode = (float)shoot_cmd_recv.friction_mode;
+    dbg_shoot.lmode = (float)shoot_cmd_recv.load_mode;
+    dbg_shoot.bspd = (float)shoot_cmd_recv.bullet_speed;
+    dbg_shoot.rate = shoot_cmd_recv.shoot_rate;
+    dbg_shoot.fr.ref = friction_l->motor_controller.pid_ref;
+    dbg_shoot.fr.lspd = friction_l->measure.speed_aps;
+    dbg_shoot.fr.rspd = friction_r->measure.speed_aps;
+    dbg_shoot.fr.out = friction_l->motor_controller.speed_PID.Output;
+    dbg_shoot.fr.stop = (float)friction_l->stop_flag;
+    dbg_shoot.ld.ref = loader->motor_controller.pid_ref;
+    dbg_shoot.ld.spd = loader->measure.speed_aps;
+    dbg_shoot.ld.tang = loader->measure.total_angle;
+    dbg_shoot.ld.out = loader->motor_controller.speed_PID.Output;
+    dbg_shoot.ld.stop = (float)loader->stop_flag;
 
     // PID参数写回:EmberProbe修改镜像值后,下一控制周期生效
-    friction_l->motor_controller.speed_PID.Kp = dbg_friction_speed_kp;
-    friction_l->motor_controller.speed_PID.Ki = dbg_friction_speed_ki;
-    friction_l->motor_controller.speed_PID.Kd = dbg_friction_speed_kd;
-    friction_l->motor_controller.speed_PID.MaxOut = dbg_friction_speed_maxout;
-    friction_l->motor_controller.speed_PID.IntegralLimit = dbg_friction_speed_ilim;
-    loader->motor_controller.speed_PID.Kp = dbg_loader_speed_kp;
-    loader->motor_controller.speed_PID.Ki = dbg_loader_speed_ki;
-    loader->motor_controller.speed_PID.Kd = dbg_loader_speed_kd;
-    loader->motor_controller.speed_PID.MaxOut = dbg_loader_speed_maxout;
-    loader->motor_controller.speed_PID.IntegralLimit = dbg_loader_speed_ilim;
-    loader->motor_controller.angle_PID.Kp = dbg_loader_angle_kp;
-    loader->motor_controller.angle_PID.Ki = dbg_loader_angle_ki;
-    loader->motor_controller.angle_PID.Kd = dbg_loader_angle_kd;
-    loader->motor_controller.angle_PID.MaxOut = dbg_loader_angle_maxout;
+    friction_l->motor_controller.speed_PID.Kp = dbg_shoot.fr.spd.kp;
+    friction_l->motor_controller.speed_PID.Ki = dbg_shoot.fr.spd.ki;
+    friction_l->motor_controller.speed_PID.Kd = dbg_shoot.fr.spd.kd;
+    friction_l->motor_controller.speed_PID.MaxOut = dbg_shoot.fr.spd.mo;
+    friction_l->motor_controller.speed_PID.IntegralLimit = dbg_shoot.fr.spd.il;
+    loader->motor_controller.speed_PID.Kp = dbg_shoot.ld.spd_pid.kp;
+    loader->motor_controller.speed_PID.Ki = dbg_shoot.ld.spd_pid.ki;
+    loader->motor_controller.speed_PID.Kd = dbg_shoot.ld.spd_pid.kd;
+    loader->motor_controller.speed_PID.MaxOut = dbg_shoot.ld.spd_pid.mo;
+    loader->motor_controller.speed_PID.IntegralLimit = dbg_shoot.ld.spd_pid.il;
+    loader->motor_controller.angle_PID.Kp = dbg_shoot.ld.ang_pid.kp;
+    loader->motor_controller.angle_PID.Ki = dbg_shoot.ld.ang_pid.ki;
+    loader->motor_controller.angle_PID.Kd = dbg_shoot.ld.ang_pid.kd;
+    loader->motor_controller.angle_PID.MaxOut = dbg_shoot.ld.ang_pid.mo;
 
     // 反馈数据,目前暂时没有要设定的反馈数据,后续可能增加应用离线监测以及卡弹反馈
     PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);

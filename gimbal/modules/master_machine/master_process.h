@@ -103,10 +103,9 @@ typedef enum
 } Target_Type_e;
 
 /* 视觉接收数据, robot_cmd订阅使用
- * yaw/pitch已换算为云台闭环帧(rad), 可直接作为小yaw/pitch角度参考:
- *   yaw   = VISION_TARGET_DIR_YAW × GYRO2GIMBAL_DIR_YAW_SMALL × target_yaw × 0.0174533 (IMU YawTotalAngle帧)
- *   pitch = VISION_TARGET_DIR_PITCH × GYRO2GIMBAL_DIR_PITCH × (-target_pitch) × 0.0174533 (闭环ref=-IMU原始pitch)
- * 自瞄方向反了改robot_def.h的VISION_TARGET_DIR_*,不要翻GYRO2GIMBAL_DIR_*(影响反馈换算) */
+ * yaw/pitch已换算为云台闭环帧(rad,规范右手系:yaw俯视逆时针+、pitch抬头+), 可直接作为小yaw/pitch角度参考:
+ *   yaw   = target_yaw × 0.0174533
+ *   pitch = target_pitch × 0.0174533 */
 typedef struct
 {
     Fire_Mode_e fire_mode;      /* AUTO_FIRE=视觉建议开火 */
