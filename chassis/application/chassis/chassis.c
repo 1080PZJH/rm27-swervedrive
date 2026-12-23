@@ -74,41 +74,13 @@ static float steer_angle_prev[4];     // 上一拍单圈角(deg),用于unwrap
 static uint8_t steer_unwrap_started;  // 首拍同步标志
 static uint8_t chassis_centering = 0; // 上电归位开关:舵轮运动学启用后不再必须归位(任意初始角度都会走最短路径),置1可重新启用,架调期推荐开着当接线自检
 
-/* ---------------- 调参用扁平变量(非static,EmberProbe可直接watch) ----------------
- * 下标统一为 [0=lf, 1=rf, 2=lb, 3=rb],每周期由SteerDebugUpdate()从电机实例同步
+/* ---------------- 调参用调试镜像结构体(定义见chassis.h) ----------------
+ * 下标统一为 [0=lf, 1=rf, 2=lb, 3=rb],每周期由DebugUpdate()从电机实例同步
+ * st.dir为角度环输出方向极性:正电流使MA600角度增大填1,减小填-1(接线属性,可在线修改)
  */
-float dbg_steer_ang_ref[4];  // 角度环目标(deg)
-float dbg_steer_ang_meas[4]; // 角度环反馈(deg, MA600连续角)
-float dbg_steer_ang_err[4];  // 角度环误差(deg)
-float dbg_steer_ang_out[4];  // 角度环输出=速度环目标(deg/s)
-float dbg_steer_spd_meas[4]; // 速度环反馈(deg/s)
-float dbg_steer_spd_out[4];  // 速度环输出=电流指令(满量程16384)
-float dbg_steer_cur_fb[4];   // 实际电流反馈
-float dbg_steer_ma600[4];    // MA600原始单圈角(deg,0~360),标定steer_center_deg用
-float dbg_steer_centering;   // 回正状态 1=进行中 0=已结束
-
-
-/* 角度环输出方向:正电流使MA600角度增大填1,减小填-1(极性反了会导致误差越推越大、输出顶满、电机飞转)
- * 下标 [0=lf, 1=rf, 2=lb, 3=rb],可在线修改
- */
-float dbg_steer_ang_dir[4] = {1.f, 1.f, 1.f, 1.f};
-
-/* 舵向角度环/速度环在线整定参数:初值由ChassisInit末尾从config同步,此处只声明
- * (例外:dbg_steer_ang_dir是方向极性,属于接线属性不归config管,上面单独赋初值) */
-float dbg_steer_ang_Kp, dbg_steer_ang_Ki, dbg_steer_ang_Kd;
-float dbg_steer_ang_MaxOut, dbg_steer_ang_IntegralLimit;
-float dbg_steer_spd_Kp, dbg_steer_spd_Ki, dbg_steer_spd_Kd;
-float dbg_steer_spd_MaxOut, dbg_steer_spd_IntegralLimit;
-float dbg_steer_spd_Output_LPF_RC;
-
-/* 驱动轮速度环在线整定参数:同上,初值由ChassisInit末尾从config同步,此处只声明
- * 四轮共用一套参数,改一个全部生效
- */
-float dbg_wheel_spd_Kp, dbg_wheel_spd_Ki, dbg_wheel_spd_Kd;
-float dbg_wheel_spd_MaxOut, dbg_wheel_spd_IntegralLimit;
-float dbg_wheel_spd_Output_LPF_RC;
-/* 驱动轮调参观测:速度环参考/反馈/输出,下标[0=lf,1=rf,2=lb,3=rb] */
-float dbg_wheel_spd_ref[4], dbg_wheel_spd_meas[4], dbg_wheel_spd_out[4];
+volatile ChassisDbg_s dbg_c = {
+    .st.dir = {1.f, 1.f, 1.f, 1.f},
+};
 
 /* ================= 舵轮运动学(移植自Rudder-Swerve-Control,步骤1/2) ================= */
 #define STEER_KIN_DIR 1.0f        // MA600连续角增大的方向与底盘逆时针(wz正向)一致填1,相反填-1,架空验证!
@@ -142,7 +114,7 @@ void ChassisInit()
     Motor_Init_Config_s chassis_motor_config = {
         .can_init_config.can_handle = &hcan2,
         .controller_param_init_config = {
-            .speed_PID = { // 驱动轮速度环,参数见文件顶部 dbg_wheel_spd_*,可在线整定
+            .speed_PID = { // 驱动轮速度环,参数见dbg_c.wh.spd.*,可在线整定
                 .Kp = 2.0f, // ref已修正为deg/s量纲,26×(1/57.3)≈0.45起步,架空在线微调
                 .Ki = 0,   // 0
                 .Kd = 0,   // 0
@@ -164,7 +136,7 @@ void ChassisInit()
     Motor_Init_Config_s chassis_steer_motor_config = {
         .can_init_config.can_handle = &hcan1,
         .controller_param_init_config = {
-            .angle_PID = { // 舵向角度环(串级外环),参数见文件顶部 dbg_steer_ang_*,可在线整定
+            .angle_PID = { // 舵向角度环(串级外环),参数见dbg_c.st.pid.ang.*,可在线整定
                 .Kp = 155.0f,//35
                 .Ki = 0.f,
                 .Kd = 0.f,
@@ -172,7 +144,7 @@ void ChassisInit()
                 .MaxOut = 3000.f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit,
             },
-            .speed_PID = { // 舵向速度环(内环,反馈单位deg/s),参数见 dbg_steer_spd_*
+            .speed_PID = { // 舵向速度环(内环,反馈单位deg/s),参数见dbg_c.st.pid.spd.*
                 .Kp = 2.0f,
                 .Ki = 0.f,
                 .Kd = 0.f,
@@ -279,27 +251,27 @@ void ChassisInit()
     chassis_pub = PubRegister("chassis_feed", sizeof(Chassis_Upload_Data_s));
 #endif // ONE_BOARD
 
-    // PID参数单一来源同步:代码里改PID只改上面两个config,上电自动覆盖dbg_*初值;
-    // 之后EmberProbe在线改dbg_*仍然有效(下个控制周期经DebugUpdate写回电机实例)
-    dbg_wheel_spd_Kp = chassis_motor_config.controller_param_init_config.speed_PID.Kp;
-    dbg_wheel_spd_Ki = chassis_motor_config.controller_param_init_config.speed_PID.Ki;
-    dbg_wheel_spd_Kd = chassis_motor_config.controller_param_init_config.speed_PID.Kd;
-    dbg_wheel_spd_MaxOut = chassis_motor_config.controller_param_init_config.speed_PID.MaxOut;
-    dbg_wheel_spd_IntegralLimit = chassis_motor_config.controller_param_init_config.speed_PID.IntegralLimit;
-    dbg_wheel_spd_Output_LPF_RC = chassis_motor_config.controller_param_init_config.speed_PID.Output_LPF_RC;
+    // PID参数单一来源同步:代码里改PID只改上面两个config,上电自动覆盖dbg_c初值;
+    // 之后EmberProbe在线改dbg_c仍然有效(下个控制周期经DebugUpdate写回电机实例)
+    dbg_c.wh.spd.kp = chassis_motor_config.controller_param_init_config.speed_PID.Kp;
+    dbg_c.wh.spd.ki = chassis_motor_config.controller_param_init_config.speed_PID.Ki;
+    dbg_c.wh.spd.kd = chassis_motor_config.controller_param_init_config.speed_PID.Kd;
+    dbg_c.wh.spd.mo = chassis_motor_config.controller_param_init_config.speed_PID.MaxOut;
+    dbg_c.wh.spd.il = chassis_motor_config.controller_param_init_config.speed_PID.IntegralLimit;
+    dbg_c.wh.spd.lpf = chassis_motor_config.controller_param_init_config.speed_PID.Output_LPF_RC;
 
-    dbg_steer_ang_Kp = chassis_steer_motor_config.controller_param_init_config.angle_PID.Kp;
-    dbg_steer_ang_Ki = chassis_steer_motor_config.controller_param_init_config.angle_PID.Ki;
-    dbg_steer_ang_Kd = chassis_steer_motor_config.controller_param_init_config.angle_PID.Kd;
-    dbg_steer_ang_MaxOut = chassis_steer_motor_config.controller_param_init_config.angle_PID.MaxOut;
-    dbg_steer_ang_IntegralLimit = chassis_steer_motor_config.controller_param_init_config.angle_PID.IntegralLimit;
+    dbg_c.st.pid.ang.kp = chassis_steer_motor_config.controller_param_init_config.angle_PID.Kp;
+    dbg_c.st.pid.ang.ki = chassis_steer_motor_config.controller_param_init_config.angle_PID.Ki;
+    dbg_c.st.pid.ang.kd = chassis_steer_motor_config.controller_param_init_config.angle_PID.Kd;
+    dbg_c.st.pid.ang.mo = chassis_steer_motor_config.controller_param_init_config.angle_PID.MaxOut;
+    dbg_c.st.pid.ang.il = chassis_steer_motor_config.controller_param_init_config.angle_PID.IntegralLimit;
 
-    dbg_steer_spd_Kp = chassis_steer_motor_config.controller_param_init_config.speed_PID.Kp;
-    dbg_steer_spd_Ki = chassis_steer_motor_config.controller_param_init_config.speed_PID.Ki;
-    dbg_steer_spd_Kd = chassis_steer_motor_config.controller_param_init_config.speed_PID.Kd;
-    dbg_steer_spd_MaxOut = chassis_steer_motor_config.controller_param_init_config.speed_PID.MaxOut;
-    dbg_steer_spd_IntegralLimit = chassis_steer_motor_config.controller_param_init_config.speed_PID.IntegralLimit;
-    dbg_steer_spd_Output_LPF_RC = chassis_steer_motor_config.controller_param_init_config.speed_PID.Output_LPF_RC;
+    dbg_c.st.pid.spd.kp = chassis_steer_motor_config.controller_param_init_config.speed_PID.Kp;
+    dbg_c.st.pid.spd.ki = chassis_steer_motor_config.controller_param_init_config.speed_PID.Ki;
+    dbg_c.st.pid.spd.kd = chassis_steer_motor_config.controller_param_init_config.speed_PID.Kd;
+    dbg_c.st.pid.spd.mo = chassis_steer_motor_config.controller_param_init_config.speed_PID.MaxOut;
+    dbg_c.st.pid.spd.il = chassis_steer_motor_config.controller_param_init_config.speed_PID.IntegralLimit;
+    dbg_c.st.pid.spd.lpf = chassis_steer_motor_config.controller_param_init_config.speed_PID.Output_LPF_RC;
 }
 
 /**
@@ -487,38 +459,38 @@ static void SteerDebugUpdate()
 {
     for (uint8_t i = 0; i < 4; ++i)
     {
-        dbg_steer_ma600[i] = MA600GetAngleDeg(steer_ma600_idx[i]);
+        dbg_c.st.ma600[i] = MA600GetAngleDeg(steer_ma600_idx[i]);
         if (steer_motor[i] == NULL)
             continue;
         PIDInstance *ang = &steer_motor[i]->motor_controller.angle_PID;
         PIDInstance *spd = &steer_motor[i]->motor_controller.speed_PID;
         // 在线整定:把dbg参数写回PID实例,EmberProbe改完下个周期(-5ms)生效
         // 角度环的Kp/Ki/Kd乘方向系数,把输出整体取反以适配电机与磁编的极性
-        ang->Kp = dbg_steer_ang_dir[i] * dbg_steer_ang_Kp;
-        ang->Ki = dbg_steer_ang_dir[i] * dbg_steer_ang_Ki;
-        ang->Kd = dbg_steer_ang_dir[i] * dbg_steer_ang_Kd;
-        ang->MaxOut = dbg_steer_ang_MaxOut;
-        ang->IntegralLimit = dbg_steer_ang_IntegralLimit;
-        spd->Kp = dbg_steer_spd_Kp;
-        spd->Ki = dbg_steer_spd_Ki;
-        spd->Kd = dbg_steer_spd_Kd;
-        spd->MaxOut = dbg_steer_spd_MaxOut;
-        spd->IntegralLimit = dbg_steer_spd_IntegralLimit;
-        spd->Output_LPF_RC = dbg_steer_spd_Output_LPF_RC;
-        dbg_steer_ang_ref[i] = ang->Ref;
-        dbg_steer_ang_meas[i] = ang->Measure;
-        dbg_steer_ang_err[i] = ang->Err;
-        dbg_steer_ang_out[i] = ang->Output;
-        dbg_steer_spd_meas[i] = spd->Measure;
-        dbg_steer_spd_out[i] = spd->Output;
-        dbg_steer_cur_fb[i] = (float)steer_motor[i]->measure.real_current;
+        ang->Kp = dbg_c.st.dir[i] * dbg_c.st.pid.ang.kp;
+        ang->Ki = dbg_c.st.dir[i] * dbg_c.st.pid.ang.ki;
+        ang->Kd = dbg_c.st.dir[i] * dbg_c.st.pid.ang.kd;
+        ang->MaxOut = dbg_c.st.pid.ang.mo;
+        ang->IntegralLimit = dbg_c.st.pid.ang.il;
+        spd->Kp = dbg_c.st.pid.spd.kp;
+        spd->Ki = dbg_c.st.pid.spd.ki;
+        spd->Kd = dbg_c.st.pid.spd.kd;
+        spd->MaxOut = dbg_c.st.pid.spd.mo;
+        spd->IntegralLimit = dbg_c.st.pid.spd.il;
+        spd->Output_LPF_RC = dbg_c.st.pid.spd.lpf;
+        dbg_c.st.ref[i] = ang->Ref;
+        dbg_c.st.meas[i] = ang->Measure;
+        dbg_c.st.err[i] = ang->Err;
+        dbg_c.st.aout[i] = ang->Output;
+        dbg_c.st.smeas[i] = spd->Measure;
+        dbg_c.st.sout[i] = spd->Output;
+        dbg_c.st.cur[i] = (float)steer_motor[i]->measure.real_current;
     }
-    dbg_steer_centering = (float)chassis_centering;
+    dbg_c.st.cent = (float)chassis_centering;
 }
 
 /**
  * @brief 把驱动轮速度环调参所需的中间量拍平成全局变量,便于EmberProbe直接watch
- * @note  与SteerDebugUpdate同款:每周期把dbg_wheel_spd_*写回四个驱动轮PID实例,
+ * @note  与SteerDebugUpdate同款:每周期把dbg_c.wh.spd.*写回四个驱动轮PID实例,
  *        EmberProbe改完下个周期(-2ms)生效;四轮共用一套参数
  */
 static void WheelDebugUpdate()
@@ -530,15 +502,15 @@ static void WheelDebugUpdate()
         if (drive_motor[i] == NULL)
             continue;
         PIDInstance *spd = &drive_motor[i]->motor_controller.speed_PID;
-        spd->Kp = dbg_wheel_spd_Kp;
-        spd->Ki = dbg_wheel_spd_Ki;
-        spd->Kd = dbg_wheel_spd_Kd;
-        spd->MaxOut = dbg_wheel_spd_MaxOut;
-        spd->IntegralLimit = dbg_wheel_spd_IntegralLimit;
-        spd->Output_LPF_RC = dbg_wheel_spd_Output_LPF_RC;
-        dbg_wheel_spd_ref[i] = spd->Ref;
-        dbg_wheel_spd_meas[i] = spd->Measure;
-        dbg_wheel_spd_out[i] = spd->Output;
+        spd->Kp = dbg_c.wh.spd.kp;
+        spd->Ki = dbg_c.wh.spd.ki;
+        spd->Kd = dbg_c.wh.spd.kd;
+        spd->MaxOut = dbg_c.wh.spd.mo;
+        spd->IntegralLimit = dbg_c.wh.spd.il;
+        spd->Output_LPF_RC = dbg_c.wh.spd.lpf;
+        dbg_c.wh.ref[i] = spd->Ref;
+        dbg_c.wh.meas[i] = spd->Measure;
+        dbg_c.wh.out[i] = spd->Output;
     }
 }
 

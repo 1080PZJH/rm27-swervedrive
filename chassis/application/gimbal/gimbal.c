@@ -19,40 +19,10 @@ static Gimbal_Ctrl_Cmd_s gimbal_cmd_recv;         // 来自cmd的控制信息
 
 static BMI088Instance *bmi088; // 云台IMU
 
-static float pitch_gravity_ff; // pitch重力前馈力矩(N·m),= dbg_gravity_ff_k * cos(IMU Pitch)
+static float pitch_gravity_ff; // pitch重力前馈力矩(N·m),= dbg_g.p.ffk * cos(IMU Pitch)
 
-// EmberProbe调试镜像变量:堆指针(pitch_motor/gimba_IMU_data)无法被采样工具解引用,
-// 在任务中把关键字段镜像到这些static变量上供监视采样
-static volatile float dbg_pitch_ref;       // 速度环参考值
-static volatile float dbg_pitch_gyro;      // IMU Gyro[0] 速度反馈
-static volatile float dbg_pitch_output;    // 速度环PID输出(力矩指令)
-static volatile float dbg_pitch_torque;    // 电机实际力矩反馈
-static volatile float dbg_pitch_err;       // 速度环误差
-static volatile float dbg_pitch_iterm;     // 速度环积分项
-static volatile float dbg_pitch_angle;     // IMU Pitch角度
-static volatile Motor_Working_Type_e dbg_pitch_stop; // 使能状态
-
-// PID参数镜像(双向同步):GimbalInit时从电机实例读入初值,GimbalTask每周期写回,
-// EmberProbe修改镜像变量后下一周期即生效,实现在线调参
-static volatile float dbg_speed_kp, dbg_speed_ki, dbg_speed_kd; // 速度环PID增益
-static volatile float dbg_speed_maxout, dbg_speed_ilim;         // 速度环输出限幅/积分限幅
-static volatile float dbg_angle_kp, dbg_angle_ki, dbg_angle_kd; // 角度环PID增益(串级启用后用)
-static volatile float dbg_angle_maxout, dbg_angle_ilim;         // 角度环输出限幅/积分限幅
-static volatile float dbg_gravity_ff_k; // 重力前馈增益(N·m),在线可调,静止时调到dbg_pitch_output均值≈0
-static volatile float dbg_angle_err;    // 角度环误差(rad)
-static volatile float dbg_angle_out;    // 角度环输出(=速度环参考,rad/s)
-
-// yaw轴调试镜像(GM6020,输出为电压指令量纲)
-static volatile float dbg_yaw_ref;       // 速度环参考(rad/s,单环调试时=摇杆直接映射)
-static volatile float dbg_yaw_gyro;      // IMU Gyro[2] 速度反馈(rad/s)
-static volatile float dbg_yaw_output;    // 速度环输出(电压指令)
-static volatile float dbg_yaw_angle;     // IMU YawTotalAngle(rad)
-static volatile float dbg_yaw_current;   // 实际电流反馈
-static volatile Motor_Working_Type_e dbg_yaw_stop; // 使能状态
-// yaw参数镜像(双向同步,同pitch机制)
-static volatile float dbg_yaw_speed_kp, dbg_yaw_speed_ki, dbg_yaw_speed_kd; // yaw速度环增益
-static volatile float dbg_yaw_angle_kp, dbg_yaw_angle_ki, dbg_yaw_angle_kd; // yaw角度环增益(串级启用后用)
-static volatile float dbg_yaw_angle_maxout; // yaw角度环输出限幅(速度参考rad/s)
+// EmberProbe调试镜像结构体定义见gimbal.h
+volatile CGDbg_s dbg_g;
 
 void GimbalInit()
 {   
@@ -135,26 +105,26 @@ void GimbalInit()
     pitch_motor = DMMotorInit(&pitch_config);
 
     // PID参数镜像读入初值,此后以镜像为准(GimbalTask每周期写回电机实例)
-    dbg_speed_kp = pitch_motor->speed_PID.Kp;
-    dbg_speed_ki = pitch_motor->speed_PID.Ki;
-    dbg_speed_kd = pitch_motor->speed_PID.Kd;
-    dbg_speed_maxout = pitch_motor->speed_PID.MaxOut;
-    dbg_speed_ilim = pitch_motor->speed_PID.IntegralLimit;
-    dbg_angle_kp = pitch_motor->angle_PID.Kp;
-    dbg_angle_ki = pitch_motor->angle_PID.Ki;
-    dbg_angle_kd = pitch_motor->angle_PID.Kd;
-    dbg_angle_maxout = pitch_motor->angle_PID.MaxOut;
-    dbg_angle_ilim = pitch_motor->angle_PID.IntegralLimit;
-    dbg_gravity_ff_k = 0.15f; // 重力前馈增益初值,上电后用EmberProbe在线标定
+    dbg_g.p.pid.spd.kp = pitch_motor->speed_PID.Kp;
+    dbg_g.p.pid.spd.ki = pitch_motor->speed_PID.Ki;
+    dbg_g.p.pid.spd.kd = pitch_motor->speed_PID.Kd;
+    dbg_g.p.pid.spd.mo = pitch_motor->speed_PID.MaxOut;
+    dbg_g.p.pid.spd.il = pitch_motor->speed_PID.IntegralLimit;
+    dbg_g.p.pid.ang.kp = pitch_motor->angle_PID.Kp;
+    dbg_g.p.pid.ang.ki = pitch_motor->angle_PID.Ki;
+    dbg_g.p.pid.ang.kd = pitch_motor->angle_PID.Kd;
+    dbg_g.p.pid.ang.mo = pitch_motor->angle_PID.MaxOut;
+    dbg_g.p.pid.ang.il = pitch_motor->angle_PID.IntegralLimit;
+    dbg_g.p.ffk = 0.15f; // 重力前馈增益初值,上电后用EmberProbe在线标定
 
     // yaw参数镜像读入初值(同pitch机制,此后以镜像为准)
-    dbg_yaw_speed_kp = yaw_motor->motor_controller.speed_PID.Kp;
-    dbg_yaw_speed_ki = yaw_motor->motor_controller.speed_PID.Ki;
-    dbg_yaw_speed_kd = yaw_motor->motor_controller.speed_PID.Kd;
-    dbg_yaw_angle_kp = yaw_motor->motor_controller.angle_PID.Kp;
-    dbg_yaw_angle_ki = yaw_motor->motor_controller.angle_PID.Ki;
-    dbg_yaw_angle_kd = yaw_motor->motor_controller.angle_PID.Kd;
-    dbg_yaw_angle_maxout = yaw_motor->motor_controller.angle_PID.MaxOut;
+    dbg_g.y.pid.spd.kp = yaw_motor->motor_controller.speed_PID.Kp;
+    dbg_g.y.pid.spd.ki = yaw_motor->motor_controller.speed_PID.Ki;
+    dbg_g.y.pid.spd.kd = yaw_motor->motor_controller.speed_PID.Kd;
+    dbg_g.y.pid.ang.kp = yaw_motor->motor_controller.angle_PID.Kp;
+    dbg_g.y.pid.ang.ki = yaw_motor->motor_controller.angle_PID.Ki;
+    dbg_g.y.pid.ang.kd = yaw_motor->motor_controller.angle_PID.Kd;
+    dbg_g.y.pid.ang.mo = yaw_motor->motor_controller.angle_PID.MaxOut;
 
     gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     gimbal_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
@@ -206,48 +176,48 @@ void GimbalTask()
     gimbal_feedback_data.yaw_motor_single_round_angle = yaw_motor->measure.angle_single_round;
 
     // 更新调试镜像变量
-    dbg_pitch_ref = pitch_motor->pid_ref;
-    dbg_pitch_gyro = gimba_IMU_data->Gyro[0];
-    dbg_pitch_output = pitch_motor->speed_PID.Output;
-    dbg_pitch_torque = pitch_motor->measure.torque;
-    dbg_pitch_err = pitch_motor->speed_PID.Err;
-    dbg_pitch_iterm = pitch_motor->speed_PID.ITerm;
-    dbg_pitch_angle = gimba_IMU_data->Pitch;
-    dbg_pitch_stop = pitch_motor->stop_flag;
-    dbg_angle_err = pitch_motor->angle_PID.Err;
-    dbg_angle_out = pitch_motor->angle_PID.Output;
+    dbg_g.p.ref = pitch_motor->pid_ref;
+    dbg_g.p.gyro = gimba_IMU_data->Gyro[0];
+    dbg_g.p.out = pitch_motor->speed_PID.Output;
+    dbg_g.p.tq = pitch_motor->measure.torque;
+    dbg_g.p.err = pitch_motor->speed_PID.Err;
+    dbg_g.p.it = pitch_motor->speed_PID.ITerm;
+    dbg_g.p.ang = gimba_IMU_data->Pitch;
+    dbg_g.p.stop = pitch_motor->stop_flag;
+    dbg_g.p.aerr = pitch_motor->angle_PID.Err;
+    dbg_g.p.aout = pitch_motor->angle_PID.Output;
 
     // yaw调试镜像更新
-    dbg_yaw_ref = yaw_motor->motor_controller.pid_ref;
-    dbg_yaw_gyro = gimba_IMU_data->Gyro[2];
-    dbg_yaw_output = yaw_motor->motor_controller.speed_PID.Output;
-    dbg_yaw_angle = gimba_IMU_data->YawTotalAngle;
-    dbg_yaw_current = yaw_motor->measure.real_current;
-    dbg_yaw_stop = yaw_motor->stop_flag;
+    dbg_g.y.ref = yaw_motor->motor_controller.pid_ref;
+    dbg_g.y.gyro = gimba_IMU_data->Gyro[2];
+    dbg_g.y.out = yaw_motor->motor_controller.speed_PID.Output;
+    dbg_g.y.ang = gimba_IMU_data->YawTotalAngle;
+    dbg_g.y.cur = yaw_motor->measure.real_current;
+    dbg_g.y.stop = yaw_motor->stop_flag;
 
     // yaw参数写回(同pitch机制)
-    yaw_motor->motor_controller.speed_PID.Kp = dbg_yaw_speed_kp;
-    yaw_motor->motor_controller.speed_PID.Ki = dbg_yaw_speed_ki;
-    yaw_motor->motor_controller.speed_PID.Kd = dbg_yaw_speed_kd;
-    yaw_motor->motor_controller.angle_PID.Kp = dbg_yaw_angle_kp;
-    yaw_motor->motor_controller.angle_PID.Ki = dbg_yaw_angle_ki;
-    yaw_motor->motor_controller.angle_PID.Kd = dbg_yaw_angle_kd;
-    yaw_motor->motor_controller.angle_PID.MaxOut = dbg_yaw_angle_maxout;
+    yaw_motor->motor_controller.speed_PID.Kp = dbg_g.y.pid.spd.kp;
+    yaw_motor->motor_controller.speed_PID.Ki = dbg_g.y.pid.spd.ki;
+    yaw_motor->motor_controller.speed_PID.Kd = dbg_g.y.pid.spd.kd;
+    yaw_motor->motor_controller.angle_PID.Kp = dbg_g.y.pid.ang.kp;
+    yaw_motor->motor_controller.angle_PID.Ki = dbg_g.y.pid.ang.ki;
+    yaw_motor->motor_controller.angle_PID.Kd = dbg_g.y.pid.ang.kd;
+    yaw_motor->motor_controller.angle_PID.MaxOut = dbg_g.y.pid.ang.mo;
 
     // pitch重力前馈:K*cos(Pitch),力矩量纲,由DMMotorControl叠加在速度环输出之后
-    pitch_gravity_ff = dbg_gravity_ff_k * cosf(gimba_IMU_data->Pitch);
+    pitch_gravity_ff = dbg_g.p.ffk * cosf(gimba_IMU_data->Pitch);
 
     // PID参数写回:EmberProbe修改镜像值后,下一控制周期生效
-    pitch_motor->speed_PID.Kp = dbg_speed_kp;
-    pitch_motor->speed_PID.Ki = dbg_speed_ki;
-    pitch_motor->speed_PID.Kd = dbg_speed_kd;
-    pitch_motor->speed_PID.MaxOut = dbg_speed_maxout;
-    pitch_motor->speed_PID.IntegralLimit = dbg_speed_ilim;
-    pitch_motor->angle_PID.Kp = dbg_angle_kp;
-    pitch_motor->angle_PID.Ki = dbg_angle_ki;
-    pitch_motor->angle_PID.Kd = dbg_angle_kd;
-    pitch_motor->angle_PID.MaxOut = dbg_angle_maxout;
-    pitch_motor->angle_PID.IntegralLimit = dbg_angle_ilim;
+    pitch_motor->speed_PID.Kp = dbg_g.p.pid.spd.kp;
+    pitch_motor->speed_PID.Ki = dbg_g.p.pid.spd.ki;
+    pitch_motor->speed_PID.Kd = dbg_g.p.pid.spd.kd;
+    pitch_motor->speed_PID.MaxOut = dbg_g.p.pid.spd.mo;
+    pitch_motor->speed_PID.IntegralLimit = dbg_g.p.pid.spd.il;
+    pitch_motor->angle_PID.Kp = dbg_g.p.pid.ang.kp;
+    pitch_motor->angle_PID.Ki = dbg_g.p.pid.ang.ki;
+    pitch_motor->angle_PID.Kd = dbg_g.p.pid.ang.kd;
+    pitch_motor->angle_PID.MaxOut = dbg_g.p.pid.ang.mo;
+    pitch_motor->angle_PID.IntegralLimit = dbg_g.p.pid.ang.il;
 
     // 推送消息
     PubPushMessage(gimbal_pub, (void *)&gimbal_feedback_data);
