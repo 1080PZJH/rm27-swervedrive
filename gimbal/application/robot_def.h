@@ -26,7 +26,7 @@
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数(大yaw为DM4310,1:1直驱无减速,反馈为弧度制position(±12.5rad多圈),电机轴=输出轴,单圈角度在gimbal.c归一化到0-360°)
-#define YAW_CHASSIS_ALIGN_RAD (2.8418f) // 云台指向车头时DM4310的position读数(rad,1:1下电机轴读数即输出轴角度);拆除皮带后机械零位可能移动,按"枪管对车头姿态上电、offset_angle≈0"重新核对
+#define YAW_CHASSIS_ALIGN_RAD (3.33162f) // 云台指向车头时DM4310的position读数(rad,1:1下电机轴读数即输出轴角度);拆除皮带后机械零位可能移动,按"枪管对车头姿态上电、offset_angle≈0"重新核对
 // 发射参数
 #define ONE_BULLET_DELTA_ANGLE 45    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
 #define REDUCTION_RATIO_LOADER 36.0f // 2006拨盘电机的减速比,英雄需要修改为3508的19.0f
@@ -44,7 +44,11 @@
 /* 步骤0:底盘控制量全链路统一单位 vx/vy为m/s,wz为rad/s,轮电机参考为转子rad/s(与speed_aps同量纲) */
 #define MAX_CHASSIS_V_MPS 3.5f    // 摇杆满杆/键盘单键对应的最大平移速度
 #define MAX_CHASSIS_WZ_RADPS 4.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
-#define CHASSIS_FOLLOW_WZ_KP 2.0f // 跟随模式增益:wz = -K * offset_rad * |offset_rad|
+/* 跟随云台PID(实际生效值在底盘工程robot_def.h,此处副本保持同步):反馈偏角rad,输出wz rad/s */
+#define CHASSIS_FOLLOW_WZ_KP   5.0f  // 比例增益
+#define CHASSIS_FOLLOW_WZ_KI   0.0f  // 积分增益(克服舵轮低速死区)
+#define CHASSIS_FOLLOW_WZ_KD   0.0f // 微分增益(微分先行阻尼)
+#define CHASSIS_FOLLOW_WZ_ILIM 0.0f  // 积分限幅(rad/s)
 
 /* IMU输出符号归一化:在ins_task.c的INS_Task输出端统一乘以这些系数,INS输出即为规范右手系(FLU:X前 Y左 Z上),
  * 下游(gimbal.c/robot_cmd.c/master_process.c)直接使用,不再各自乘±1;换IMU安装方式只改这里。
@@ -58,6 +62,10 @@
 #define IMU_SIGN_GX     1 // Gyro[0]方向(pitch轴角速度,抬头为正)
 #define IMU_SIGN_GY    -1 // Gyro[1]方向(roll轴角速度,右侧向下为正)
 #define IMU_SIGN_GZ     1  // Gyro[2]方向(yaw轴角速度,俯视逆时针为正)
+
+/* 视觉发送(MCU->视觉)方向修正:仅作用于上报给视觉的IMU姿态/角速度,不影响云台闭环与内部IMU规范帧。
+ * 视觉侧pitch轴与云台规范帧相反,故上报时取反;pitch角速度同号取反,保证视觉端角度与角速度自洽 */
+#define VISION_SEND_IMU_PITCH_SIGN (-1) // 上报视觉pitch角度/角速度方向系数(1不反,-1取反)
 
 /* 大yaw归中环角度反馈=小yaw编码器相对偏角,参考=偏角的死区钳位:死区内跟随不出力,小yaw偏角超死区才拉回边界归中 */
 /* 小yaw机械左右限位编码器值(0~8191):手动把枪管顶到左/右机械挡块,分别按dbg_yaw_small_ecd读数填入;
@@ -81,13 +89,24 @@
 // 上电锚点随上电位姿整体平移约一圈(展开位上电:展开-2.08/折叠-4.2;折叠位上电:折叠+2.0/展开+4.07),
 // 故两个目标角不能写死,由fold.c在上电首帧反馈时按锚点识别上电位姿并动态标定)
 #define FOLD_BOOT_UP_POS   (2.05558f)  // 展开位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
-#define FOLD_BOOT_DOWN_POS (-0.20161f) // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+#define FOLD_BOOT_DOWN_POS (-0.03605f) // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
 // 折叠行程由两个上电锚点直接推得,锚点重测后自动更新,保证一致性:
 // 锚点差=行程-2πk(两锚点跨过单圈回绕边界时k=1,差为负);行程恒为正且<π,差为负则加2π还原
 #define FOLD_TRAVEL_RAD ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) < 0 ? \
                          ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) + 6.28319f) : \
                          (FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS))
 #define FOLD_SPEED_RADPS 3.0f // 折叠/展开过程fold电机角速度(rad/s),匀速斜坡限速;过大pitch闭环来不及补偿,云台无法保持水平
+
+// 折叠前置准备参数:收到折叠(FOLD_DOWN)指令后,fold.c状态机依次执行
+// 1)底盘跟随云台,直到|offset_angle|<FOLD_CHASSIS_ALIGN_TOL_DEG
+// 2)小yaw推到左机械限位 + 大yaw转到FOLD_BIG_YAW_POS_RAD,两者都到位
+// 3)fold电机才开始向折叠位运动;展开(FOLD_UP)不经过准备直接执行
+#define FOLD_CHASSIS_ALIGN_TOL_DEG  (5.0f)  // 度,底盘跟随到位阈值(底盘跟随PID积分可消除低速死区残余偏角)
+#define FOLD_BIG_YAW_POS_RAD        (4.12089f)  // TODO: 折叠准备时大yaw目标位置(DM4310 position读数,rad,与YAW_CHASSIS_ALIGN_RAD同约定,相对底盘;最短路径收敛)
+#define FOLD_BIG_YAW_TOL_RAD        (0.05f) // rad,大yaw到位判定容差
+#define FOLD_YAW_SMALL_LEFT_TOL_RAD (0.02f) // rad,小yaw顶左限位到位判定容差(约1.15°,编码器约26)
+#define FOLD_YAW_SMALL_SPEED_RADPS  (2.0f)  // rad/s,折叠准备时小yaw推向左侧限位的参考角速度(斜坡)
+#define FOLD_PITCH_DEG              (-3.0f) // 度,折叠准备与折叠/展开运动期间pitch参考(规范IMU Pitch,抬头为正)
 
 // 检查是否出现主控板定义冲突,只允许一个开发板定义存在,否则编译会自动报错
 #if (defined(ONE_BOARD) && defined(CHASSIS_BOARD)) || \
@@ -173,6 +192,18 @@ typedef enum
     FOLD_DOWN,     // 折叠
 } fold_mode_e;
 
+// 折叠状态机状态(fold.c维护,经fold_feed发布给cmd覆盖底盘/云台控制)
+typedef enum
+{
+    FOLD_ST_IDLE = 0,      // 空闲/停机:不干预底盘与云台,fold电机零输入
+    FOLD_ST_CHASSIS_ALIGN, // 折叠准备1:底盘跟随云台直到到位,fold电机保持在展开位
+    FOLD_ST_YAW_PREP,      // 折叠准备2:小yaw顶左限位+大yaw到指定位置,fold电机保持在展开位
+    FOLD_ST_FOLD_DOWN,     // 折叠中:fold电机斜坡向折叠位运动,云台保持锁定
+    FOLD_ST_FOLDED,        // 折叠到位保持:云台保持锁定
+    FOLD_ST_FOLD_UP,       // 展开中:fold电机斜坡向展开位运动(云台锁定状态沿用进入前)
+    FOLD_ST_HOLD_UP,       // 展开到位保持:云台恢复正常控制
+} fold_state_e;
+
 // 功率限制,从裁判系统获取,是否有必要保留?
 typedef struct
 { // 功率控制
@@ -210,6 +241,7 @@ typedef struct
     float yaw_small_speed_ff; // 小yaw角速度前馈(rad/s,闭环帧),自瞄接管时由视觉ref_yaw_v直通,替代参考数值微分
 
     uint8_t vision_aim; // 视觉自瞄接管标志:1=自瞄接管云台(大yaw归中死区切换为YAW_BIG_CENTER_DEADZONE_AIM),0=手动
+    uint8_t fold_yaw_lock; // 折叠准备/保持标志:1=大yaw脱离偏角归中环,改为DM编码器角闭环到FOLD_BIG_YAW_POS_RAD(小yaw仍按yaw_small参考闭环)
     gimbal_mode_e gimbal_mode;
 } Gimbal_Ctrl_Cmd_s;
 
@@ -229,15 +261,18 @@ typedef struct
 typedef struct
 {
     fold_mode_e fold_mode;
+    uint8_t chassis_aligned; // 底盘跟随到位标志:robot_cmd按|offset_angle|<FOLD_CHASSIS_ALIGN_TOL_DEG每周期判定,供fold状态机CHASSIS_ALIGN状态使用
 } Fold_Ctrl_Cmd_s;
 
-// fold发布的反馈数据,由cmd订阅:折叠/展开过程中cmd强制pitch参考为水平,并据两个目标角判切换方向
+// fold发布的反馈数据,由cmd订阅:cmd据fold_state覆盖底盘/云台控制,折叠/展开过程中强制pitch参考为水平,并据两个目标角判切换方向
 typedef struct
 {
     float fold_angle;         // fold电机当前角度(运动中为斜坡轨迹中间值,停机时为position反馈)
     float fold_up_ref;        // 动态标定的展开位置参考(rad,上电首帧锚点+行程推得)
     float fold_down_ref;      // 动态标定的折叠位置参考(rad)
     uint8_t fold_in_progress; // 1=折叠/展开运动中,0=到位或停机
+    uint8_t fold_state;       // fold_state_e 状态机当前状态,cmd据此覆盖底盘/云台控制
+    uint8_t fold_yaw_lock;    // 1=折叠准备/折叠保持期间云台锁定(大yaw到宏位置+小yaw冻结/顶左限位),0=云台正常控制
 } Fold_Upload_Data_s;
 
 /* ----------------gimbal/shoot/chassis发布的反馈数据----------------*/
@@ -269,6 +304,7 @@ typedef struct
     attitude_t gimbal_imu_data;
     uint16_t yaw_motor_single_round_angle;
     float yaw_small_rel_angle; // 小yaw相对大yaw载体的偏角(rad),符号恒为"枪管沿DM正方向偏为负"(归中环负反馈稳定所决定,与大yaw单圈角约定相反),robot_cmd叠加进offset_angle时取反
+    float yaw_big_pos_rad;     // 大yaw DM编码器position读数(rad),折叠准备时大yaw闭环与到位判定用
 } Gimbal_Upload_Data_s;
 
 typedef struct

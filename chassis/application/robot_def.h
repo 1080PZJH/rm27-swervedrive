@@ -26,7 +26,7 @@
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数(大yaw为DM4310,1:1直驱无减速,反馈为弧度制position(±12.5rad多圈),电机轴=输出轴,单圈角度在gimbal.c归一化到0-360°)
-#define YAW_CHASSIS_ALIGN_RAD (2.8418f) // 云台指向车头时DM4310的position读数(rad,1:1下电机轴读数即输出轴角度);拆除皮带后机械零位可能移动,按"枪管对车头姿态上电、offset_angle≈0"重新核对
+#define YAW_CHASSIS_ALIGN_RAD (3.33162f) // 云台指向车头时DM4310的position读数(rad,1:1下电机轴读数即输出轴角度);拆除皮带后机械零位可能移动,按"枪管对车头姿态上电、offset_angle≈0"重新核对
 #define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时的电机编码器值(6020模板保留,当前未使用;pitch实际用IMU反馈,软件限位见PITCH_ANGLE_MAX/MIN)
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
@@ -47,7 +47,13 @@
 /* 步骤0:底盘控制量全链路统一单位 vx/vy为m/s,wz为rad/s,轮电机参考为转子rad/s(与speed_aps同量纲) */
 #define MAX_CHASSIS_V_MPS 3.5f    // 摇杆满杆/键盘单键对应的最大平移速度
 #define MAX_CHASSIS_WZ_RADPS 6.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
-#define CHASSIS_FOLLOW_WZ_KP 4.0f // 跟随模式增益:wz = -K * offset_rad * |offset_rad|
+/* 跟随云台PID:反馈=偏角offset_angle(rad),参考=0,输出=底盘旋转角速度wz(rad/s)
+ * 比例提供快速收敛,积分克服舵轮低速死区(轮合成速度<0.05m/s停转,对应|wz|≈0.166rad/s)消除残余偏角,
+ * 微分(微分先行)对偏角变化率即底盘角速度形成阻尼,抑制接近到位时的超调 */
+#define CHASSIS_FOLLOW_WZ_KP   5.0f // 比例增益
+#define CHASSIS_FOLLOW_WZ_KI   0.0f // 积分增益
+#define CHASSIS_FOLLOW_WZ_KD   0.0f // 微分增益
+#define CHASSIS_FOLLOW_WZ_ILIM 0.0f // 积分限幅(rad/s),上限须能单独推过低速死区
 
 #define GYRO2GIMBAL_DIR_YAW_BIG -1 // 大yaw的陀螺仪方向系数,1为相同,-1为相反(实测反馈符号反向后修正)
 #define GYRO2GIMBAL_DIR_PITCH   -1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反

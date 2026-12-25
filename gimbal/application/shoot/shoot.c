@@ -299,8 +299,8 @@ void ShootTask()
             DJIMotorSetRef(friction_r, 0);
             break;
         default: // 当前为了调试设定的默认值,还没有加入裁判系统无法读取弹速
-            DJIMotorSetRef(friction_l, FRICTION_RPM_2_APS(6200));//6200
-            DJIMotorSetRef(friction_r, FRICTION_RPM_2_APS(6200));
+            DJIMotorSetRef(friction_l, FRICTION_RPM_2_APS(7600));//6200
+            DJIMotorSetRef(friction_r, FRICTION_RPM_2_APS(7600));
             break;
         }
     }

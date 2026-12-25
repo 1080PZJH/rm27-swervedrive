@@ -20,4 +20,10 @@ void RobotCMDTask();
  */
 void VisionTask();
 
+/**
+ * @brief 折叠状态机对底盘/云台控制量的覆盖(底盘跟随/云台锁定/小yaw顶左限位/pitch强制水平)
+ * @param yaw_small_prev 模式分发前的小yaw参考,锁定期间用于丢弃本周期手动/视觉修改
+ */
+void FoldCmdOverride(float yaw_small_prev);
+
 #endif // !ROBOT_CMD_H

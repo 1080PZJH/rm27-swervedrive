@@ -52,6 +52,7 @@ static Chassis_Ctrl_Cmd_s chassis_cmd_recv;         // 底盘接收到的控制�
 static Chassis_Upload_Data_s chassis_feedback_data; // 底盘回传的反馈数据
 
 static PIDInstance buffer_PID;             // 用于底盘的缓冲能量PID
+static PIDInstance chassis_follow_PID;     // 跟随云台PID:偏角(rad)→wz(rad/s),参数初值见robot_def.h,在线镜像dbg_c.flw.pid
 static referee_info_t *referee_data;       // 用于获取裁判系统的数据
 static Referee_Interactive_info_t ui_data; // UI数据，将底盘中的数据传入此结构体的对应变量中，UI会自动检测是否变化，对应显示UI
 
@@ -222,6 +223,22 @@ void ChassisInit()
         .MaxOut = 1000,
     };
     PIDInit(&buffer_PID, &Buffer_pid_conf); // 缓冲能量PID初始化
+
+    // 跟随云台PID:反馈偏角(rad)→输出wz(rad/s),替换原二次律 wz=-K*θ|θ|
+    PID_Init_Config_s follow_pid_conf = {
+        .Kp = CHASSIS_FOLLOW_WZ_KP,
+        .Ki = CHASSIS_FOLLOW_WZ_KI,
+        .Kd = CHASSIS_FOLLOW_WZ_KD,
+        .MaxOut = MAX_CHASSIS_WZ_RADPS,
+        .IntegralLimit = CHASSIS_FOLLOW_WZ_ILIM,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+    };
+    PIDInit(&chassis_follow_PID, &follow_pid_conf);
+    dbg_c.flw.pid.kp = follow_pid_conf.Kp;
+    dbg_c.flw.pid.ki = follow_pid_conf.Ki;
+    dbg_c.flw.pid.kd = follow_pid_conf.Kd;
+    dbg_c.flw.pid.mo = follow_pid_conf.MaxOut;
+    dbg_c.flw.pid.il = follow_pid_conf.IntegralLimit;
     SuperCap_Init_Config_s cap_conf = {
         .can_config = {
             .can_handle = &hcan2,
@@ -514,6 +531,40 @@ static void WheelDebugUpdate()
     }
 }
 
+/**
+ * @brief 跟随云台PID复位:清积分/微分等状态并刷新时间戳,
+ *        避免非跟随模式下长时间不调用导致切回跟随时dt异常大或旧积分残留
+ */
+static void ChassisFollowPidReset(void)
+{
+    chassis_follow_PID.Pout = 0;
+    chassis_follow_PID.Iout = 0;
+    chassis_follow_PID.Dout = 0;
+    chassis_follow_PID.ITerm = 0;
+    chassis_follow_PID.Output = 0;
+    chassis_follow_PID.Last_Output = 0;
+    chassis_follow_PID.Last_Dout = 0;
+    chassis_follow_PID.Last_Err = 0;
+    chassis_follow_PID.Last_ITerm = 0;
+    chassis_follow_PID.Last_Measure = chassis_cmd_recv.offset_angle * DEGREE_2_RAD;
+    DWT_GetDeltaT(&chassis_follow_PID.DWT_CNT);
+}
+
+/**
+ * @brief 跟随云台PID调试镜像:每周期把dbg_c.flw.pid写回PID实例(EmberProbe在线整定),
+ *        并同步偏角反馈与上周期输出供观察
+ */
+static void ChassisFollowDebugUpdate(void)
+{
+    chassis_follow_PID.Kp = dbg_c.flw.pid.kp;
+    chassis_follow_PID.Ki = dbg_c.flw.pid.ki;
+    chassis_follow_PID.Kd = dbg_c.flw.pid.kd;
+    chassis_follow_PID.MaxOut = dbg_c.flw.pid.mo;
+    chassis_follow_PID.IntegralLimit = dbg_c.flw.pid.il;
+    dbg_c.flw.off = chassis_cmd_recv.offset_angle * DEGREE_2_RAD;
+    dbg_c.flw.out = chassis_follow_PID.Output;
+}
+
 /* 机器人底盘控制核心任务 */
 void ChassisTask()
 {
@@ -529,6 +580,7 @@ void ChassisTask()
     SteerCenterUpdate();
     SteerDebugUpdate(); // 同步调参用扁平变量(舵向)
     WheelDebugUpdate(); // 同步调参用扁平变量(驱动轮),并在线写回PID参数
+    ChassisFollowDebugUpdate(); // 跟随云台PID在线调参写回与镜像
     if (chassis_centering)
     { // 回正期间忽略遥控指令,轮毂保持不动,舵向由回正逻辑控制
         chassis_cmd_recv.vx = 0;
@@ -573,15 +625,24 @@ void ChassisTask()
         DJIMotorEnable(steer_motor[3]);
     }
 
+    // 非跟随模式下复位跟随PID(清积分、刷新时间戳),避免切回跟随时dt异常大或旧积分残留
+    if (chassis_cmd_recv.chassis_mode != CHASSIS_FOLLOW_GIMBAL_YAW || chassis_cmd_recv.estop)
+        ChassisFollowPidReset();
+
     // 根据控制模式设定旋转速度,wz统一为rad/s
     switch (chassis_cmd_recv.chassis_mode)
     {
     case CHASSIS_NO_FOLLOW: // 底盘不旋转,但维持全向机动,一般用于调整云台姿态
         chassis_cmd_recv.wz = 0;
         break;
-    case CHASSIS_FOLLOW_GIMBAL_YAW: { // 跟随云台,误差角度平方律输出(rad/s)
+    case CHASSIS_FOLLOW_GIMBAL_YAW: { // 跟随云台:PID输出wz(rad/s),反馈偏角rad、参考0,负反馈方向由PID符号自动保证
+        if (chassis_cmd_recv.estop)
+        {
+            chassis_cmd_recv.wz = 0;
+            break;
+        }
         float offset_rad = chassis_cmd_recv.offset_angle * DEGREE_2_RAD;
-        chassis_cmd_recv.wz = -CHASSIS_FOLLOW_WZ_KP * offset_rad * fabsf(offset_rad);
+        chassis_cmd_recv.wz = PIDCalculate(&chassis_follow_PID, offset_rad, 0.0f);
         break;
     }
     case CHASSIS_ROTATE: // 自旋,同时保持全向机动;转速为MAX_CHASSIS_WZ_RADPS,后续增加不规则的变速策略

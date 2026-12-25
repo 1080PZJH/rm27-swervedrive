@@ -47,7 +47,8 @@ typedef struct
     float out;   // 速度环输出(力矩指令,N·m)
     float gz;    // 底盘回传自旋角速度(rad/s,仅ROTATE模式透传)
     float sff;   // 自旋前馈实际叠加值(rad/s)
-    float ang;   // IMU YawTotalAngle(rad),仅观察用
+    float ang;   // IMU YawTotalAngle(rad),仅观察用(世界系,上电零点任意,与折叠目标无关)
+    float pos;   // 大yaw连续展开角(rad,模2π=物理角,已处理±12.5回绕),折叠目标FOLD_BIG_YAW_POS_RAD按此核对
     float rel;   // 小yaw编码器相对偏角(rad),归中环角度反馈
     float ff;    // 大yaw力矩前馈到小yaw输出的电压值
     float ffk;   // 前馈系数(电压/N·m),0起调,在线整定
@@ -120,6 +121,12 @@ float YawBigCenterRefUpdate(void);
  * @brief 小yaw角速度前馈更新(自瞄直通视觉目标角速度,手动用参考数值微分+限幅+低通)
  */
 void YawSmallSpeedFFUpdate(void);
+
+/**
+ * @brief 大yaw DM position连续展开角更新(按±12.5/25rad回绕展开),每周期GimbalTask开头调用一次
+ * @return 连续展开角(rad),模2π即真实物理角
+ */
+float YawBigPosContUpdate(void);
 
 /**
  * @brief 云台回传反馈数据更新(IMU姿态+大yaw连续角折算0~360°单圈角)

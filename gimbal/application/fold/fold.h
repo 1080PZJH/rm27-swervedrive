@@ -18,6 +18,7 @@ typedef struct
     float kp, ki, kd; // 角度环PID增益
     float mo, il; // 角度环输出限幅/积分限幅
     Motor_Working_Type_e stop; // 使能状态
+    uint8_t state; // 状态机当前状态(fold_state_e)
 } FoldDbg_s;
 
 extern volatile FoldDbg_s dbg_fold;
@@ -29,9 +30,46 @@ extern volatile FoldDbg_s dbg_fold;
 void FoldInit();
 
 /**
- * @brief 折叠机构任务
+ * @brief 折叠机构任务(内含状态机)
  *
  */
 void FoldTask();
+
+/**
+ * @brief 上电首帧反馈动态标定展开/折叠两个位置参考
+ */
+void FoldRefCalibrate(void);
+
+/**
+ * @brief 折叠状态机状态转移(200Hz)
+ */
+void FoldStateMachineUpdate(void);
+
+/**
+ * @brief 折叠电机输出更新:按状态机状态斜坡趋近目标并下发参考
+ * @param dt 距上一周期的时间(ms)
+ */
+void FoldMotorControlUpdate(float dt);
+
+/**
+ * @brief 发布折叠反馈数据(fold_feed)
+ */
+void FoldFeedbackPublish(void);
+
+/**
+ * @brief 刷新EmberProbe调试镜像并写回PID参数
+ */
+void FoldDebugUpdate(void);
+
+/**
+ * @brief 小yaw左限位相对中位的偏角(rad),符号与gimbal_feedback_data.yaw_small_rel_angle一致
+ */
+float FoldYawSmallLeftRelRad(void);
+
+/**
+ * @brief 折叠准备阶段小yaw顶左限位与大yaw到指定位置是否都到位
+ * @return 1=到位,0=未到位
+ */
+uint8_t FoldYawPrepDone(void);
 
 #endif // FOLD_H

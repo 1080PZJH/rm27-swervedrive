@@ -10,6 +10,7 @@
 #include <math.h> // fabsf,折叠方向判断用
 #include "dji_motor.h"
 #include "bmi088.h"
+#include "fold.h" // 折叠状态机小yaw左限位相对偏角计算
 // bsp
 #include "bsp_dwt.h"
 #include "bsp_log.h"
@@ -93,12 +94,13 @@ static void VisionFeedAndSend()
     if (ins_attitude == NULL)
         ins_attitude = INS_Init(); // GimbalInit已初始化INS,此处仅获取数据指针,不会重复初始化
     VisionSetFlag(chassis_fetch_data.enemy_color, VISION_MODE_AIM, chassis_fetch_data.bullet_speed);
-    // IMU已在INS输出端归一为规范右手系(与视觉端同向),直接发送;姿态角为度×0.0174533转rad,Gyro为rad/s
+    // IMU已在INS输出端归一为规范右手系;视觉侧pitch轴相反,按VISION_SEND_IMU_PITCH_SIGN取反后上报
+    // 姿态角为度×0.0174533转rad,Gyro为rad/s
     VisionSetAltitude(ins_attitude->YawTotalAngle * VISION_DEG2RAD,
-                      ins_attitude->Pitch * VISION_DEG2RAD,
+                      ins_attitude->Pitch * VISION_DEG2RAD * VISION_SEND_IMU_PITCH_SIGN,
                       ins_attitude->Roll * VISION_DEG2RAD);
     VisionSetVelocity(ins_attitude->Gyro[2], // 下标[0]=pitch/[1]=roll/[2]=yaw,与gimbal.c一致
-                      ins_attitude->Gyro[0],
+                      ins_attitude->Gyro[0] * VISION_SEND_IMU_PITCH_SIGN,
                       ins_attitude->Gyro[1]);
     VisionSend();
 }
@@ -145,6 +147,8 @@ void RobotCMDInit()
     gimbal_cmd_send.pitch = 0;
     gimbal_cmd_send.pitch_torque = 0; // DM pitch电机扭矩,默认不叠加
     gimbal_cmd_send.chassis_gz = 0;   // 底盘自旋角速度前馈默认0,非小陀螺模式恒为0
+    gimbal_cmd_send.fold_yaw_lock = 0; // 上电不锁定云台
+    fold_cmd_send.chassis_aligned = 0;
     fold_cmd_send.fold_mode = FOLD_OFF; // 上电默认零力停机,拨左开关[上]才展开/折叠,不自动动作;
                                         // 目标角由fold.c上电首帧按锚点动态标定,任意姿态上电均可正确判向;
                                         // 注意:上电零力期间机构可能因重力/pitch反作用矩下垂,建议展开位(有机械限位)上电
@@ -449,6 +453,8 @@ void RobotCMDTask()
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     CalcOffsetAngle();
+    // 底盘跟随到位标志(供fold状态机CHASSIS_ALIGN状态判断)
+    fold_cmd_send.chassis_aligned = (fabsf(chassis_cmd_send.offset_angle) < FOLD_CHASSIS_ALIGN_TOL_DEG) ? 1 : 0;
     // 遥控器左侧开关[上]边沿检测(独立于模式分发,每周期执行):每次拨到[上]翻转一次折叠状态(FOLD_UP<->FOLD_DOWN)
     // 上电首周期仅记录开关状态不触发切换:防止遥控器开关恰好停在[上]档位时,上电即自动展开
     static uint8_t switch_left_was_up = 0;
@@ -463,12 +469,22 @@ void RobotCMDTask()
     }
     else if (switch_left_is_up && !switch_left_was_up) // 上升沿:本拍[上]且上一拍非[上],仅此一拍成立,开关停在[上]不会连续翻转
     {
-        // 方向由电机当前position决定,与上电姿态/历史切换次数无关:离哪个目标近就向另一个目标运动
-        // 两个目标角由fold.c上电首帧动态标定(锚点随上电位姿平移约一圈,不能写死),经fold_feed回传
-        float fold_pos = fold_fetch_data.fold_angle;
-        float dist_up   = fabsf(fold_pos - fold_fetch_data.fold_up_ref);
-        float dist_down = fabsf(fold_pos - fold_fetch_data.fold_down_ref);
-        fold_cmd_send.fold_mode = (dist_up < dist_down) ? FOLD_DOWN : FOLD_UP;
+        // 准备阶段或折叠运动中再次拨动视为取消/反向展开(fold电机此时仍在展开位,按距离会误判为继续折叠)
+        if (fold_fetch_data.fold_state == FOLD_ST_CHASSIS_ALIGN ||
+            fold_fetch_data.fold_state == FOLD_ST_YAW_PREP ||
+            fold_fetch_data.fold_state == FOLD_ST_FOLD_DOWN)
+        {
+            fold_cmd_send.fold_mode = FOLD_UP;
+        }
+        else
+        {
+            // 方向由电机当前position决定,与上电姿态/历史切换次数无关:离哪个目标近就向另一个目标运动
+            // 两个目标角由fold.c上电首帧动态标定(锚点随上电位姿平移约一圈,不能写死),经fold_feed回传
+            float fold_pos = fold_fetch_data.fold_angle;
+            float dist_up   = fabsf(fold_pos - fold_fetch_data.fold_up_ref);
+            float dist_down = fabsf(fold_pos - fold_fetch_data.fold_down_ref);
+            fold_cmd_send.fold_mode = (dist_up < dist_down) ? FOLD_DOWN : FOLD_UP;
+        }
     }
     switch_left_was_up = switch_left_is_up; // 无条件更新上一拍状态,开关拨回[下]/[中]后才能再次触发边沿
 
@@ -476,28 +492,26 @@ void RobotCMDTask()
     // 模式切换沿:清零自瞄总开关,防止遥控器拨轮残留的使能状态带进键鼠模式
     {
         static uint8_t last_mode = 0; // 0=遥控器,1=键鼠
-        uint8_t cur_mode = switch_is_down(rc_data[TEMP].rc.switch_left) ? 0 : 1;
+        uint8_t cur_mode = switch_is_mid(rc_data[TEMP].rc.switch_left) ? 1 : 0; // [中]为键鼠,[下]/[上]均按遥控器处理
         if (cur_mode != last_mode)
             vision_aim_enable = 0;
         last_mode = cur_mode;
     }
     gimbal_cmd_send.vision_aim = 0; // 每周期先清自瞄接管标志,视觉接管时由VisionAimApply置1
     gimbal_cmd_send.yaw_small_speed_ff = 0.0f; // 每周期先清视觉速度前馈,自瞄接管时由VisionAimApply填ref_yaw_v
-    if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
+    float yaw_small_prev = gimbal_cmd_send.yaw_small; // 模式分发前的小yaw参考,折叠锁定期间用于丢弃本周期手动/视觉修改
+    if (switch_is_down(rc_data[TEMP].rc.switch_left) || switch_is_up(rc_data[TEMP].rc.switch_left)) // [下]遥控器控制;[上]为折叠触发档,保持[上]时同样按遥控器处理(否则折叠完成后摇杆无输入,底盘无法平移)
         RemoteControlSet();
-    else if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[中],键鼠控制(原[上]档位改作折叠切换)
+    else if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[中],键鼠控制
         MouseKeySet();
 
     PitchSoftLimit(); // pitch软限位,遥控器/键鼠两条路径统一覆盖
 
+    FoldCmdOverride(yaw_small_prev); // 折叠状态机对底盘/云台控制量的覆盖(须在chassis_gz计算之前)
+
     // 底盘自旋角速度前馈下发:仅小陀螺模式把底盘IMU实测gz透传给gimbal(大yaw速度参考前馈),
     // 其余模式强制0——跟随模式下若叠加该前馈,大yaw会反向抵消底盘旋转,offset_angle不再变化,底盘跟随环失掉误差来源
     gimbal_cmd_send.chassis_gz = (chassis_cmd_send.chassis_mode == CHASSIS_ROTATE) ? chassis_fetch_data.chassis_gz : 0.0f;
-
-    // 折叠/展开过程中强制pitch参考为水平并屏蔽打杆:闭环帧ref=0对应IMU Pitch=0°(水平),
-    // pitch为IMU世界系闭环,参考恒0即可让pitch电机自动补偿fold电机转动,保持云台水平
-    if (fold_fetch_data.fold_in_progress)
-        gimbal_cmd_send.pitch = 0.0f;
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 
@@ -514,4 +528,55 @@ void RobotCMDTask()
     PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);
     PubPushMessage(fold_cmd_pub, (void *)&fold_cmd_send);
+}
+
+/* 折叠状态机对底盘/云台控制量的覆盖(每周期在模式分发与限位之后调用):
+ * - CHASSIS_ALIGN:强制底盘跟随云台并对齐,平移置零
+ * - 云台锁定(yaw_lock:YAW_PREP/折叠运动/折叠保持):大yaw由gimbal锁到宏位置;
+ *   底盘切NO_FOLLOW(大yaw锁位后offset_angle不再随世界指向变化,底盘跟随会持续旋转);
+ *   准备/折叠/展开运动期间平移置零,折叠完成保持(FOLDED)后允许手动平移;
+ *   屏蔽手动/视觉对小yaw参考的修改;YAW_PREP期间按小yaw相对偏角反馈斜坡推进yaw_small参考顶左限位
+ * - 准备与fold运动期间强制pitch参考为水平(0),pitch世界系闭环自动保持水平 */
+void FoldCmdOverride(float yaw_small_prev)
+{
+    uint8_t state = fold_fetch_data.fold_state;
+    uint8_t yaw_lock = fold_fetch_data.fold_yaw_lock;
+
+    if (state == FOLD_ST_CHASSIS_ALIGN)
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
+        chassis_cmd_send.vx = 0.0f;
+        chassis_cmd_send.vy = 0.0f;
+    }
+    else if (yaw_lock)
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        if (state != FOLD_ST_FOLDED) // 折叠到位保持阶段保留手动平移,其余锁定阶段冻结底盘
+        {
+            chassis_cmd_send.vx = 0.0f;
+            chassis_cmd_send.vy = 0.0f;
+        }
+    }
+
+    gimbal_cmd_send.fold_yaw_lock = yaw_lock;
+    if (yaw_lock)
+    {
+        gimbal_cmd_send.vision_aim = 0;
+        gimbal_cmd_send.yaw_small_speed_ff = 0.0f;
+        gimbal_cmd_send.yaw_small = yaw_small_prev; // 丢弃本周期摇杆/鼠标/视觉对小yaw参考的修改
+    }
+    if (state == FOLD_ST_YAW_PREP)
+    {
+        // 小yaw相对偏角反馈:目标=左限位相对偏角;yaw_small参考增大→相对偏角减小(朝左限位方向)
+        float rel_err = gimbal_fetch_data.yaw_small_rel_angle - FoldYawSmallLeftRelRad();
+        float step = FOLD_YAW_SMALL_SPEED_RADPS * CMD_DT;
+        if (rel_err > FOLD_YAW_SMALL_LEFT_TOL_RAD)
+            gimbal_cmd_send.yaw_small += step;
+        else if (rel_err < -FOLD_YAW_SMALL_LEFT_TOL_RAD)
+            gimbal_cmd_send.yaw_small -= step;
+    }
+    // 折叠准备与fold运动过程中强制pitch参考为FOLD_PITCH_DEG(闭环帧rad,规范IMU Pitch,抬头为正),
+    // pitch为IMU世界系闭环,参考固定即可让pitch电机自动补偿fold电机转动,保持指定俯仰角
+    if (state == FOLD_ST_YAW_PREP || fold_fetch_data.fold_in_progress)
+        gimbal_cmd_send.pitch = FOLD_PITCH_DEG * 0.0174532925f;
 }

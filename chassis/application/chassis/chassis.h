@@ -37,8 +37,16 @@ typedef struct
 
 typedef struct
 {
+    float off; // 跟随偏角反馈(rad,含符号)
+    float out; // 跟随PID输出(=wz参考,rad/s)
+    ChassisPid_s pid; // 跟随云台PID参数(在线可调)
+} ChassisFollowDbg_s;
+
+typedef struct
+{
     ChassisSteerDbg_s st;
     ChassisWheelDbg_s wh;
+    ChassisFollowDbg_s flw;
 } ChassisDbg_s;
 
 extern volatile ChassisDbg_s dbg_c;

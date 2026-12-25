@@ -45,6 +45,8 @@ static DMMotorInstance *yaw_big_motor, *pitch_motor;
 static DJIMotorInstance *yaw_small_motor;        // 小yaw(GM6020,FDCAN2 ID4),大小yaw协同的内环
 static float yaw_small_angle_fb, yaw_small_gyro_fb;  // 小yaw专用IMU反馈缓冲:rad量纲,IMU已在INS输出端归一为规范右手系,直接取用
 static float yaw_big_rel_angle_fb; // 大yaw归中环角度反馈:小yaw编码器相对偏角(rad),0=小yaw机械中位,参考=偏角死区钳位(见GimbalTask)
+static float yaw_big_pos_cont;     // 大yaw DM position连续展开角(rad):按±12.5/25rad回绕展开,模2π即真实物理角,避免回绕后raw值漂移7.6°/次
+static float yaw_big_pos_last;     // 上拍大yaw DM原始position(rad),连续展开用
 static float yaw_small_ff;         // 大yaw力矩前馈到小yaw输出的电压指令,叠加在小yaw速度环之后
 static float yaw_big_spin_ff;      // 小陀螺大yaw速度参考前馈(rad/s),= YAW_BIG_SPIN_FF_K * 底盘gz,经SPEED_REF_FEEDFORWARD通道叠加
 static float yaw_small_speed_ff;       // 小yaw角速度前馈(rad/s,闭环帧),经SPEED_FEEDFORWARD通道叠加到速度环参考
@@ -265,6 +267,9 @@ void GimbalTask()
     // 经SPEED_REF_FEEDFORWARD通道叠加到速度环参考,与DM编码器速度反馈同帧
     yaw_big_spin_ff = YAW_BIG_SPIN_FF_K * gimbal_cmd_recv.chassis_gz;
 
+    // 先更新大yaw连续展开角,本拍归中/折叠锁定/反馈统一使用该角(避免小陀螺累计回绕后raw position漂移)
+    YawBigPosContUpdate();
+
     // 大yaw归中环反馈与参考(须在模式分发前算好:大yaw参考由本拍偏角决定)
     float yaw_big_center_ref = YawBigCenterRefUpdate();
 
@@ -325,7 +330,8 @@ void GimbalTask()
     dbg.yb.fdb = yaw_big_motor->measure.velocity; // DM编码器转速,速度环真实反馈(MOTOR_FEED)
     dbg.yb.out = yaw_big_motor->speed_PID.Output;
     dbg.yb.ang = yaw_big_angle_fb;
-    dbg.yb.rel = yaw_big_rel_angle_fb; // 原始相对偏角
+    dbg.yb.pos = yaw_big_pos_cont; // 大yaw连续展开角(rad,模2π=物理角),折叠目标核对用
+    dbg.yb.rel = gimbal_feedback_data.yaw_small_rel_angle; // 小yaw相对偏角(折叠锁定期间反馈被大yaw位置占用,此处取真实偏角)
     dbg.yb.gz = gimbal_cmd_recv.chassis_gz; // 底盘回传自旋角速度(仅CHASSIS_ROTATE模式非零,符号核对用)
     dbg.yb.sff = yaw_big_spin_ff; // 自旋前馈实际叠加到速度环参考的值,应=K*dbg.yb.gz
     dbg.ys.ecd = (float)yaw_small_motor->measure.ecd;
@@ -413,6 +419,22 @@ float YawBigCenterRefUpdate(void)
     yaw_big_rel_angle_fb = yaw_big_rel_rad;
     gimbal_feedback_data.yaw_small_rel_angle = yaw_big_rel_rad; // 与归中环反馈同值:符号恒为"枪管沿DM正方向偏为负"(与大yaw单圈角约定相反),robot_cmd叠加进offset_angle时取反
 
+    // 折叠准备/保持:大yaw脱离偏角归中环,改用DM编码器绝对角闭环到宏指定位置;
+    // 反馈按目标所在圈归一(±π)保证走最短路径;偏角仍照常回传供cmd计算offset_angle
+    if (gimbal_cmd_recv.fold_yaw_lock)
+    {
+        // 使用连续展开角而非raw position:raw在±12.5rad回绕时因回绕周期25rad≠8π会产生7.6°/次的物理角漂移,
+        // 小陀螺累计多圈后raw值模2π与目标相同但物理姿态已偏,导致提前折叠/折叠位姿错误
+        float pos = yaw_big_pos_cont;
+        while (pos - FOLD_BIG_YAW_POS_RAD > 3.14159265f)
+            pos -= 6.2831853f;
+        while (pos - FOLD_BIG_YAW_POS_RAD < -3.14159265f)
+            pos += 6.2831853f;
+        yaw_big_rel_angle_fb = pos;
+        dbg.yb.cref = FOLD_BIG_YAW_POS_RAD;
+        return FOLD_BIG_YAW_POS_RAD;
+    }
+
     // 大yaw归中参考=偏角死区钳位:死区内ref=当前偏角(角度环误差恒0,大yaw只由速度环阻尼保持,跟随小yaw不出归中力矩);
     // 超死区ref=死区边界(拉回边界即停,避免在死区边缘往复抖动),即小yaw偏角超过死区后大yaw才归中
     float yaw_big_center_ref;
@@ -452,24 +474,33 @@ void YawSmallSpeedFFUpdate(void)
     yaw_small_ref_prev = yaw_small_motor->motor_controller.pid_ref;
 }
 
+/* 大yaw DM position连续展开角更新(200Hz调用一次):
+ * DM position范围±12.5rad,到达边界回绕跳变25rad;按25rad展开成连续角后模2π即真实物理角。
+ * 注意raw position本身回绕后模2π会漂移(25rad≠4整圈,每次回绕差0.1327rad≈7.6°),
+ * 小陀螺连续同向旋转累计多圈后raw值不可再直接用于折叠目标比较/角度闭环 */
+float YawBigPosContUpdate(void)
+{
+    float pos = yaw_big_motor->measure.position;
+    float delta = pos - yaw_big_pos_last;
+    if (delta > DM_P_MAX) // 单周期正常增量远小于半窗口,超过即视为回绕
+        delta -= (DM_P_MAX - DM_P_MIN);
+    else if (delta < DM_P_MIN)
+        delta += (DM_P_MAX - DM_P_MIN);
+    yaw_big_pos_cont += delta;
+    yaw_big_pos_last = pos;
+    return yaw_big_pos_cont;
+}
+
 /* 设置回传反馈数据,主要是imu和yaw的ecd */
 void GimbalFeedbackDataUpdate(void)
 {
     gimbal_feedback_data.gimbal_imu_data = *gimba_IMU_data;
-    // DM反馈为输出轴弧度(1:1直驱,±12.5rad的PMAX窗口),转0~360°供底盘跟随;
-    // position到达PMAX边界会回绕(±25rad跳变),先累加展开成连续角,否则小陀螺时单圈角每次回绕跳变125°导致跟随抖动
-    static float yaw_big_last_position, yaw_big_angle_cont;
-    float yaw_delta = yaw_big_motor->measure.position - yaw_big_last_position;
-    if (yaw_delta > DM_P_MAX) // 单周期正常增量远小于半窗口,超过即视为回绕
-        yaw_delta -= (DM_P_MAX - DM_P_MIN);
-    else if (yaw_delta < DM_P_MIN)
-        yaw_delta += (DM_P_MAX - DM_P_MIN);
-    yaw_big_angle_cont += yaw_delta;
-    yaw_big_last_position = yaw_big_motor->measure.position;
-    float yaw_deg = fmodf(yaw_big_angle_cont * 57.29578f, 360.0f);
+    // 用连续展开角折算0~360°供底盘跟随,避免回绕跳变
+    float yaw_deg = fmodf(yaw_big_pos_cont * 57.29578f, 360.0f);
     if (yaw_deg < 0)
         yaw_deg += 360.0f;
     gimbal_feedback_data.yaw_motor_single_round_angle = (uint16_t)yaw_deg;
+    gimbal_feedback_data.yaw_big_pos_rad = yaw_big_pos_cont; // 折叠准备时大yaw闭环/到位判定用(连续角)
 }
 
 /* 小yaw/pitch PID参数写回:手控用dbg.*.pid.m一套,自瞄(vision_aim=1)用dbg.*.pid.a一套,
