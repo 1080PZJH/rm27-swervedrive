@@ -88,14 +88,14 @@
 // 折叠机构参数(电机角度闭环;实测DM上电时以"单圈绝对角"初始化读数,会话内多圈累计,
 // 上电锚点随上电位姿整体平移约一圈(展开位上电:展开-2.08/折叠-4.2;折叠位上电:折叠+2.0/展开+4.07),
 // 故两个目标角不能写死,由fold.c在上电首帧反馈时按锚点识别上电位姿并动态标定)
-#define FOLD_BOOT_UP_POS   (2.05558f)  // 展开位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
-#define FOLD_BOOT_DOWN_POS (-0.03605f) // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+#define FOLD_BOOT_UP_POS   (1.94741f)  // 展开位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
+#define FOLD_BOOT_DOWN_POS (-0.12401f) // 折叠位上电时的单圈绝对读数(用于识别上电位姿,TODO:机构变动后重新核对)
 // 折叠行程由两个上电锚点直接推得,锚点重测后自动更新,保证一致性:
 // 锚点差=行程-2πk(两锚点跨过单圈回绕边界时k=1,差为负);行程恒为正且<π,差为负则加2π还原
 #define FOLD_TRAVEL_RAD ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) < 0 ? \
                          ((FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS) + 6.28319f) : \
                          (FOLD_BOOT_UP_POS - FOLD_BOOT_DOWN_POS))
-#define FOLD_SPEED_RADPS 3.0f // 折叠/展开过程fold电机角速度(rad/s),匀速斜坡限速;过大pitch闭环来不及补偿,云台无法保持水平
+#define FOLD_SPEED_RADPS 3.5f // 折叠/展开过程fold电机角速度(rad/s),匀速斜坡限速;过大pitch闭环来不及补偿,云台无法保持水平
 
 // 折叠前置准备参数:收到折叠(FOLD_DOWN)指令后,fold.c状态机依次执行
 // 1)底盘跟随云台,直到|offset_angle|<FOLD_CHASSIS_ALIGN_TOL_DEG
@@ -155,6 +155,7 @@ typedef enum
     GIMBAL_ZERO_FORCE = 0, // 电流零输入
     GIMBAL_FREE_MODE,      // 云台自由运动模式,即与底盘分离(底盘此时应为NO_FOLLOW)反馈值为电机total_angle;似乎可以改为全部用IMU数据?
     GIMBAL_GYRO_MODE,      // 云台陀螺仪反馈模式,反馈值为陀螺仪pitch,total_yaw_angle,底盘可以为小陀螺和跟随模式
+    GIMBAL_BOOT_PITCH_HOLD, // 上电阶段仅Pitch水平闭环+重力前馈,两个Yaw保持零力
 } gimbal_mode_e;
 
 // 发射模式设置

@@ -301,6 +301,13 @@ void GimbalTask()
             DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // pitch角度参考(rad),robot_cmd中做角度增量和软件限位
             DJIMotorSetRef(yaw_small_motor, gimbal_cmd_recv.yaw_small); // 小yaw角度参考(rad),robot_cmd中摇杆角度增量,松手保持当前指向
             break;
+        // 上电阶段:仅Pitch做IMU水平角度闭环+重力前馈(见GimbalFeedforwardUpdate),两个Yaw零力
+        case GIMBAL_BOOT_PITCH_HOLD:
+            DMMotorStop(yaw_big_motor);
+            DJIMotorStop(yaw_small_motor);
+            DMMotorEnable(pitch_motor);
+            DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch); // 上电参考0°(水平),robot_cmd中固定
+            break;
         default:
             break;  
     }

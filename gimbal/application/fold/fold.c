@@ -52,9 +52,9 @@ void FoldInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 6.5f, // 单角度环:输出直接为力矩指令(N·m)
-                .Ki = 0,
-                .Kd = 0,
+                .Kp = 3.0f, // 单角度环:输出直接为力矩指令(N·m)
+                .Ki = 0.15,
+                .Kd = 0.3,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 3,
                 .MaxOut = 3, // 力矩限幅(N·m),DM4310最大10

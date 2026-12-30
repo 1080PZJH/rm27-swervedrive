@@ -60,6 +60,10 @@ static Fold_Upload_Data_s fold_fetch_data; // 从折叠机构获取的反馈信�
 
 static Robot_Status_e robot_state; // 机器人整体工作状态
 
+/* 上电Pitch水平保持标志:上电后为1,期间仅Pitch做IMU水平闭环+重力前馈,两个Yaw零力;
+ * 遥控器模式分发给出正常云台模式后清0,急停(拨轮>300/ROBOT_STOP)也清0且不再恢复 */
+static uint8_t boot_pitch_hold = 1;
+
 /* 自瞄总开关:遥控器模式拨轮每上推过-100一次翻转一次(边沿触发,无需保持),键鼠模式由G键翻转,
  * 模式切换时清零;开启时摩擦轮同时置位,接管判断统一见VisionAimApply调用处 */
 static uint8_t vision_aim_enable = 0;
@@ -145,6 +149,8 @@ void RobotCMDInit()
     cmd_can_comm = CANCommInit(&comm_conf);
 #endif // GIMBAL_BOARD
     gimbal_cmd_send.pitch = 0;
+    gimbal_cmd_send.gimbal_mode = GIMBAL_BOOT_PITCH_HOLD; // 上电先仅保持Pitch水平,等待正常云台控制接管
+    boot_pitch_hold = 1;
     gimbal_cmd_send.pitch_torque = 0; // DM pitch电机扭矩,默认不叠加
     gimbal_cmd_send.chassis_gz = 0;   // 底盘自旋角速度前馈默认0,非小陀螺模式恒为0
     gimbal_cmd_send.fold_yaw_lock = 0; // 上电不锁定云台
@@ -408,6 +414,7 @@ static void EmergencyHandler()
     if (rc_data[TEMP].rc.dial > 300 || robot_state == ROBOT_STOP) // 还需添加重要应用和模块离线的判断
     {
         robot_state = ROBOT_STOP;
+        boot_pitch_hold = 0; // 急停后不再回到上电Pitch保持
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
         chassis_cmd_send.estop = 1; // 额外断电舵向(轮毂由ZERO_FORCE分支断电)
@@ -500,6 +507,9 @@ void RobotCMDTask()
     gimbal_cmd_send.vision_aim = 0; // 每周期先清自瞄接管标志,视觉接管时由VisionAimApply置1
     gimbal_cmd_send.yaw_small_speed_ff = 0.0f; // 每周期先清视觉速度前馈,自瞄接管时由VisionAimApply填ref_yaw_v
     float yaw_small_prev = gimbal_cmd_send.yaw_small; // 模式分发前的小yaw参考,折叠锁定期间用于丢弃本周期手动/视觉修改
+    // 仅左上开关拨到[下]时取消上电Pitch保持,交由正常遥控控制接管;[中]/[上]保持上电保持
+    if (boot_pitch_hold && switch_is_down(rc_data[TEMP].rc.switch_left))
+        boot_pitch_hold = 0;
     if (switch_is_down(rc_data[TEMP].rc.switch_left) || switch_is_up(rc_data[TEMP].rc.switch_left)) // [下]遥控器控制;[上]为折叠触发档,保持[上]时同样按遥控器处理(否则折叠完成后摇杆无输入,底盘无法平移)
         RemoteControlSet();
     else if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[中],键鼠控制
@@ -514,6 +524,14 @@ void RobotCMDTask()
     gimbal_cmd_send.chassis_gz = (chassis_cmd_send.chassis_mode == CHASSIS_ROTATE) ? chassis_fetch_data.chassis_gz : 0.0f;
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
+
+    // 上电尚未被正常云台控制接管前(含遥控器离线阶段):仅Pitch水平闭环+重力前馈,两个Yaw零力;
+    // 急停分支已把boot_pitch_hold清0,因此不会覆盖急停零力
+    if (boot_pitch_hold)
+    {
+        gimbal_cmd_send.gimbal_mode = GIMBAL_BOOT_PITCH_HOLD;
+        gimbal_cmd_send.pitch = 0.0f;
+    }
 
     // 视觉发送已移至VisionTask(1kHz,由StartINSTASK调度),此处仅维护chassis_fetch_data等低频配置数据
 

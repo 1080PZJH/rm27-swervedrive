@@ -7,7 +7,8 @@
 #include "cmsis_os.h"
 
 #include "robot.h"
-#include "gimbal.h"
+#include "robot_cmd.h" // StartINSTASK 调用 VisionTask
+#include "gimbal.h"    // StartMOTORTASK 调用 GimbalFeedbackUpdate/GimbalFeedforwardUpdate
 #include "ins_task.h"
 #include "motor_task.h"
 #include "referee_task.h"
