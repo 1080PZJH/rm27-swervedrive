@@ -26,4 +26,9 @@ void VisionTask();
  */
 void FoldCmdOverride(float yaw_small_prev);
 
+/**
+ * @brief 上电自动运动:先pitch后yaw依次在宏设定范围内往返,覆盖手动/视觉参考
+ */
+void AutoMotionUpdate(void);
+
 #endif // !ROBOT_CMD_H

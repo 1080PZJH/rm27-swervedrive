@@ -517,6 +517,8 @@ void RobotCMDTask()
 
     PitchSoftLimit(); // pitch软限位,遥控器/键鼠两条路径统一覆盖
 
+    AutoMotionUpdate(); // 上电自动运动(宏使能时覆盖yaw/pitch参考,折叠锁定期间自动暂停)
+
     FoldCmdOverride(yaw_small_prev); // 折叠状态机对底盘/云台控制量的覆盖(须在chassis_gz计算之前)
 
     // 底盘自旋角速度前馈下发:仅小陀螺模式把底盘IMU实测gz透传给gimbal(大yaw速度参考前馈),
@@ -597,4 +599,79 @@ void FoldCmdOverride(float yaw_small_prev)
     // pitch为IMU世界系闭环,参考固定即可让pitch电机自动补偿fold电机转动,保持指定俯仰角
     if (state == FOLD_ST_YAW_PREP || fold_fetch_data.fold_in_progress)
         gimbal_cmd_send.pitch = FOLD_PITCH_DEG * 0.0174532925f;
+}
+
+/* 上电自动运动:先pitch后yaw依次在宏设定范围内往返,覆盖手动/视觉参考;
+ * 顺序:pitch到上限 → yaw到上限 → pitch到下限 → yaw到下限 → 循环,单轴运动时另一轴保持;
+ * AUTO_MOTION_ENABLE=0时为空函数,行为与正常运行完全一致;
+ * 折叠锁定/折叠运动期间暂停(内部参考冻结,解锁后继续);急停/遥控器离线仍由EmergencyHandler优先零力 */
+void AutoMotionUpdate(void)
+{
+#if AUTO_MOTION_ENABLE
+    if (fold_fetch_data.fold_yaw_lock || fold_fetch_data.fold_in_progress)
+        return;
+
+    typedef enum
+    {
+        AUTO_ST_PITCH_TO_MAX = 0, // pitch向抬头上限运动
+        AUTO_ST_YAW_TO_MAX,       // yaw向正向上限运动
+        AUTO_ST_PITCH_TO_MIN,     // pitch向低头下限运动
+        AUTO_ST_YAW_TO_MIN,       // yaw向负向下限运动,完成后回到pitch上限循环
+    } auto_state_e;
+
+    static float auto_yaw_ref = 0.0f, auto_pitch_ref = 0.0f; // 参考(rad),初值对应上电姿态
+    static auto_state_e auto_state = AUTO_ST_PITCH_TO_MAX;
+    const float yaw_min = AUTO_MOTION_YAW_MIN_DEG * 0.0174532925f;
+    const float yaw_max = AUTO_MOTION_YAW_MAX_DEG * 0.0174532925f;
+    const float pitch_min = AUTO_MOTION_PITCH_MIN_DEG * 0.0174532925f;
+    const float pitch_max = AUTO_MOTION_PITCH_MAX_DEG * 0.0174532925f;
+    const float step = AUTO_MOTION_SPEED_RADPS * CMD_DT;
+
+    switch (auto_state)
+    {
+    case AUTO_ST_PITCH_TO_MAX:
+        auto_pitch_ref += step;
+        if (auto_pitch_ref >= pitch_max)
+        {
+            auto_pitch_ref = pitch_max;
+            auto_state = AUTO_ST_YAW_TO_MAX;
+        }
+        break;
+    case AUTO_ST_YAW_TO_MAX:
+        auto_yaw_ref += step;
+        if (auto_yaw_ref >= yaw_max)
+        {
+            auto_yaw_ref = yaw_max;
+            auto_state = AUTO_ST_PITCH_TO_MIN;
+        }
+        break;
+    case AUTO_ST_PITCH_TO_MIN:
+        auto_pitch_ref -= step;
+        if (auto_pitch_ref <= pitch_min)
+        {
+            auto_pitch_ref = pitch_min;
+            auto_state = AUTO_ST_YAW_TO_MIN;
+        }
+        break;
+    case AUTO_ST_YAW_TO_MIN:
+        auto_yaw_ref -= step;
+        if (auto_yaw_ref <= yaw_min)
+        {
+            auto_yaw_ref = yaw_min;
+            auto_state = AUTO_ST_PITCH_TO_MAX;
+        }
+        break;
+    default:
+        auto_state = AUTO_ST_PITCH_TO_MAX;
+        break;
+    }
+
+    // 接管云台:世界系角度闭环,清自瞄标志与前馈,丢弃本周期手动/视觉参考
+    gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    gimbal_cmd_send.yaw_small = auto_yaw_ref;
+    gimbal_cmd_send.pitch = auto_pitch_ref;
+    gimbal_cmd_send.vision_aim = 0;
+    gimbal_cmd_send.yaw_small_speed_ff = 0.0f;
+    boot_pitch_hold = 0; // 退出上电Pitch水平保持,否则模式会被覆盖回BOOT_PITCH_HOLD
+#endif
 }

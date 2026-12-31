@@ -41,7 +41,7 @@ typedef struct
 
 typedef struct
 {
-    float ref;   // 角度环参考(=偏角死区钳位后的归中目标偏角,rad)
+    float ref;   // 角度环参考(手控=偏角死区钳位后的归中目标偏角rad;自瞄锁位=保持角绝对角rad)
     float gyro;  // IMU Gyro[2](rad/s),仅观察用;速度环反馈是DM编码器velocity
     float fdb;   // 速度环速度反馈(=DM编码器velocity,rad/s)
     float out;   // 速度环输出(力矩指令,N·m)
@@ -49,12 +49,12 @@ typedef struct
     float sff;   // 自旋前馈实际叠加值(rad/s)
     float ang;   // IMU YawTotalAngle(rad),仅观察用(世界系,上电零点任意,与折叠目标无关)
     float pos;   // 大yaw连续展开角(rad,模2π=物理角,已处理±12.5回绕),折叠目标FOLD_BIG_YAW_POS_RAD按此核对
-    float rel;   // 小yaw编码器相对偏角(rad),归中环角度反馈
+    float rel;   // 小yaw编码器相对偏角(rad),手控归中环角度反馈;自瞄锁位时角度反馈改为pos
     float ff;    // 大yaw力矩前馈到小yaw输出的电压值
     float ffk;   // 前馈系数(电压/N·m),0起调,在线整定
     float aout;  // 角度环输出(=速度参考,rad/s)
     float cur;   // 实际力矩反馈(N·m)
-    float cref;  // 归中参考(偏角死区钳位,rad)
+    float cref;  // 归中/锁位参考(手控=偏角死区钳位rad;自瞄锁位=保持角H绝对角rad)
     Motor_Working_Type_e stop; // 使能状态
     DbgPidSet_s pid;
 } DbgYawBig_s;
@@ -112,8 +112,8 @@ void GimbalFeedbackUpdate();
 void GimbalFeedforwardUpdate();
 
 /**
- * @brief 大yaw归中环反馈与参考更新:小yaw编码器偏角→rad,按偏角死区钳位
- * @return 大yaw归中环角度参考(rad)
+ * @brief 大yaw归中环/自瞄锁位参考更新:手控用偏角死区钳位;自瞄用DM编码器连续角位置锁位(死区内保持角冻结,超死区拉回边界)
+ * @return 大yaw角度环参考(rad)
  */
 float YawBigCenterRefUpdate(void);
 
@@ -123,7 +123,7 @@ float YawBigCenterRefUpdate(void);
 void YawSmallSpeedFFUpdate(void);
 
 /**
- * @brief 大yaw DM position连续展开角更新(按±12.5/25rad回绕展开),每周期GimbalTask开头调用一次
+ * @brief 大yaw DM position连续展开角更新(按±12.5/25rad回绕展开),在1kHz的GimbalFeedbackUpdate中调用
  * @return 连续展开角(rad),模2π即真实物理角
  */
 float YawBigPosContUpdate(void);

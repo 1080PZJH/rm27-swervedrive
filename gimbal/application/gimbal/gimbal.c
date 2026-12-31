@@ -9,7 +9,7 @@
 #include <math.h>
 
 // pitch重力前馈增益(N·m):前馈力矩=k*cos(IMU Pitch),k≈枪管水平时的重力保持力矩,EmberProbe在线标定
-#define PITCH_GRAVITY_FF_K (1.4f)
+#define PITCH_GRAVITY_FF_K (1.6f)
 
 // 小yaw解耦前馈增益(电压/N·m):大yaw期望力矩×k叠加到小yaw电压输出,抵消大yaw加速时对枪管的耦合拖拽,
 // 符号含在k中(先0起调,抓τ与小yaw速度环输出的相关性定符号:补偿分量与τ同向k取正,反向取负),再从小到大整定幅值
@@ -44,9 +44,11 @@ static attitude_t *gimba_IMU_data; // 云台IMU数据
 static DMMotorInstance *yaw_big_motor, *pitch_motor;
 static DJIMotorInstance *yaw_small_motor;        // 小yaw(GM6020,FDCAN2 ID4),大小yaw协同的内环
 static float yaw_small_angle_fb, yaw_small_gyro_fb;  // 小yaw专用IMU反馈缓冲:rad量纲,IMU已在INS输出端归一为规范右手系,直接取用
-static float yaw_big_rel_angle_fb; // 大yaw归中环角度反馈:小yaw编码器相对偏角(rad),0=小yaw机械中位,参考=偏角死区钳位(见GimbalTask)
+static float yaw_big_rel_angle_fb; // 大yaw角度环角度反馈:手控=小yaw编码器相对偏角(rad),自瞄锁位=大yaw自身DM连续角(1kHz刷新),折叠锁定=归一后的pos
 static float yaw_big_pos_cont;     // 大yaw DM position连续展开角(rad):按±12.5/25rad回绕展开,模2π即真实物理角,避免回绕后raw值漂移7.6°/次
 static float yaw_big_pos_last;     // 上拍大yaw DM原始position(rad),连续展开用
+static float yaw_big_hold_pos;     // 自瞄锁位保持角(连续角rad):进入自瞄沿捕获,死区内冻结,偏角超死区才微调
+static uint8_t yaw_big_hold_active; // 自瞄锁位标志:1=大yaw角度反馈切为自身DM编码器连续角,0=偏角归中环
 static float yaw_small_ff;         // 大yaw力矩前馈到小yaw输出的电压指令,叠加在小yaw速度环之后
 static float yaw_big_spin_ff;      // 小陀螺大yaw速度参考前馈(rad/s),= YAW_BIG_SPIN_FF_K * 底盘gz,经SPEED_REF_FEEDFORWARD通道叠加
 static float yaw_small_speed_ff;       // 小yaw角速度前馈(rad/s,闭环帧),经SPEED_FEEDFORWARD通道叠加到速度环参考
@@ -267,10 +269,9 @@ void GimbalTask()
     // 经SPEED_REF_FEEDFORWARD通道叠加到速度环参考,与DM编码器速度反馈同帧
     yaw_big_spin_ff = YAW_BIG_SPIN_FF_K * gimbal_cmd_recv.chassis_gz;
 
-    // 先更新大yaw连续展开角,本拍归中/折叠锁定/反馈统一使用该角(避免小陀螺累计回绕后raw position漂移)
-    YawBigPosContUpdate();
+    // 大yaw连续展开角已在GimbalFeedbackUpdate()中1kHz刷新(见该函数),本拍归中/折叠锁定/反馈直接使用
 
-    // 大yaw归中环反馈与参考(须在模式分发前算好:大yaw参考由本拍偏角决定)
+    // 大yaw归中环/自瞄锁位参考(须在模式分发前算好:大yaw参考由本拍偏角决定)
     float yaw_big_center_ref = YawBigCenterRefUpdate();
 
     // @todo:现在已不再需要电机反馈,实际上可以始终使用IMU的姿态数据来作为云台的反馈,yaw电机的offset只是用来跟随底盘
@@ -384,6 +385,12 @@ void GimbalFeedbackUpdate()
     // 注意滤波引入相位滞后,若振荡源于闭环失稳而非噪声,加重滤波会进一步降低相位裕量
     yaw_small_gyro_lpf += dbg.ys.glpfk * (yaw_gyro_raw - yaw_small_gyro_lpf);
     yaw_small_gyro_fb = yaw_small_gyro_lpf;
+
+    // 大yaw连续展开角1kHz刷新(原在200Hz GimbalTask):自瞄锁位/折叠位置环的角度反馈与参考同帧,反馈延迟从最大5ms降到1ms
+    YawBigPosContUpdate();
+    // 自瞄锁位:角度反馈切为大yaw自身DM编码器连续角,与GimbalTask下发的保持角参考配合形成位置刚度抗小yaw扰动
+    if (yaw_big_hold_active)
+        yaw_big_rel_angle_fb = yaw_big_pos_cont;
 }
 
 /* 云台前馈统一1kHz刷新(原先在200Hz的GimbalTask中计算,刷新慢导致前馈阶梯化、延迟最大5ms):
@@ -411,10 +418,13 @@ void GimbalFeedforwardUpdate()
     dbg.ys.ff = yaw_small_speed_ff; // 实际叠加的角速度前馈,应=K*滤波后参考角速度
 }
 
-/* 大yaw归中参考计算:小yaw编码器相对大yaw的偏角折算成rad并按±180°展开(0=机械中位),
- * 再按偏角死区钳位得到大yaw归中角度参考
- * 副作用:更新yaw_big_rel_angle_fb(归中环反馈)、gimbal_feedback_data.yaw_small_rel_angle(回传cmd)、dbg.yb.cref镜像
- * 返回值:大yaw归中环角度参考(rad) */
+/* 大yaw归中参考计算:小yaw编码器相对大yaw的偏角折算成rad并按±180°展开(0=机械中位)
+ * 手控:按偏角死区钳位得到归中角度参考,角度反馈=偏角(rel),死区内ref=rel误差恒0仅速度环阻尼;
+ * 自瞄锁位:角度反馈切为大yaw自身DM编码器连续角(1kHz刷新,见GimbalFeedbackUpdate),参考=保持角H(进入沿捕获后冻结),
+ *          仅当|偏角|超过死区才微调H把偏角拉回死区边界;死区内位置环提供刚度,抗小yaw静摩擦/反作用扰动,
+ *          不再像"死区内ref=rel"那样误差恒0、只剩速度环阻尼而被小yaw带动
+ * 副作用:更新yaw_big_rel_angle_fb(角度环反馈)、gimbal_feedback_data.yaw_small_rel_angle(回传cmd)、dbg.yb.cref镜像
+ * 返回值:大yaw角度环参考(rad) */
 float YawBigCenterRefUpdate(void)
 {
     int32_t yaw_small_rel_ecd = (int32_t)yaw_small_motor->measure.ecd - YAW_SMALL_CENTER_ECD;
@@ -423,13 +433,13 @@ float YawBigCenterRefUpdate(void)
     else if (yaw_small_rel_ecd < -4096)
         yaw_small_rel_ecd += 8192;
     float yaw_big_rel_rad = YAW_BIG_REL2GIMBAL_DIR * (float)yaw_small_rel_ecd * ECD_ANGLE_COEF_DJI * 0.0174532925f;
-    yaw_big_rel_angle_fb = yaw_big_rel_rad;
     gimbal_feedback_data.yaw_small_rel_angle = yaw_big_rel_rad; // 与归中环反馈同值:符号恒为"枪管沿DM正方向偏为负"(与大yaw单圈角约定相反),robot_cmd叠加进offset_angle时取反
 
     // 折叠准备/保持:大yaw脱离偏角归中环,改用DM编码器绝对角闭环到宏指定位置;
     // 反馈按目标所在圈归一(±π)保证走最短路径;偏角仍照常回传供cmd计算offset_angle
     if (gimbal_cmd_recv.fold_yaw_lock)
     {
+        yaw_big_hold_active = 0; // 折叠锁定优先,退出自瞄锁位
         // 使用连续展开角而非raw position:raw在±12.5rad回绕时因回绕周期25rad≠8π会产生7.6°/次的物理角漂移,
         // 小陀螺累计多圈后raw值模2π与目标相同但物理姿态已偏,导致提前折叠/折叠位姿错误
         float pos = yaw_big_pos_cont;
@@ -442,12 +452,33 @@ float YawBigCenterRefUpdate(void)
         return FOLD_BIG_YAW_POS_RAD;
     }
 
-    // 大yaw归中参考=偏角死区钳位:死区内ref=当前偏角(角度环误差恒0,大yaw只由速度环阻尼保持,跟随小yaw不出归中力矩);
+    // 自瞄锁位:进入沿捕获当前大yaw连续角作为保持角H,角度反馈切为自身DM编码器连续角;
+    // 偏角超死区才移动H把偏角拉回死区边界,死区内H冻结、位置环只抗扰动不跟随小yaw
+    if (gimbal_cmd_recv.vision_aim)
+    {
+        if (!yaw_big_hold_active)
+        {
+            yaw_big_hold_pos = yaw_big_pos_cont;
+            yaw_big_rel_angle_fb = yaw_big_pos_cont; // 反馈先切pos再置标志,避免1kHz任务抢占时参考仍是手控偏角(≈0)而反馈已是pos(≈3.28)产生误差冲击
+            DMMotorSetRef(yaw_big_motor, yaw_big_hold_pos); // 参考与反馈同拍切到保持角,GimbalTask随后SetRef同值
+            yaw_big_hold_active = 1;
+        }
+        float deadzone_rad = YAW_BIG_CENTER_DEADZONE_AIM * 0.0174532925f; // 宏为角度制(度),闭环量为rad
+        if (yaw_big_rel_rad > deadzone_rad)
+            yaw_big_hold_pos -= (yaw_big_rel_rad - deadzone_rad); // 偏角过大→降低保持角,把偏角拉回死区边界
+        else if (yaw_big_rel_rad < -deadzone_rad)
+            yaw_big_hold_pos += (-deadzone_rad - yaw_big_rel_rad);
+        yaw_big_rel_angle_fb = yaw_big_pos_cont; // 本拍同步为pos,避免切换拍反馈仍为rel(≈0)与参考pos(≈3.28)差出巨大误差冲击
+        dbg.yb.cref = yaw_big_hold_pos;
+        return yaw_big_hold_pos;
+    }
+    yaw_big_hold_active = 0;
+
+    // 手控归中:反馈=偏角,参考=偏角死区钳位:死区内ref=当前偏角(角度环误差恒0,大yaw只由速度环阻尼保持,跟随小yaw不出归中力矩);
     // 超死区ref=死区边界(拉回边界即停,避免在死区边缘往复抖动),即小yaw偏角超过死区后大yaw才归中
+    yaw_big_rel_angle_fb = yaw_big_rel_rad;
     float yaw_big_center_ref;
-    // 自瞄接管时换用独立死区宏:自瞄下小yaw由视觉闭环,大yaw无需频繁跟随归中
-    float deadzone_deg = gimbal_cmd_recv.vision_aim ? YAW_BIG_CENTER_DEADZONE_AIM : YAW_BIG_CENTER_DEADZONE;
-    float deadzone_rad = deadzone_deg * 0.0174532925f; // 宏为角度制(度),闭环量为rad
+    float deadzone_rad = YAW_BIG_CENTER_DEADZONE * 0.0174532925f; // 宏为角度制(度),闭环量为rad
     if (yaw_big_rel_rad > deadzone_rad)
         yaw_big_center_ref = deadzone_rad;
     else if (yaw_big_rel_rad < -deadzone_rad)

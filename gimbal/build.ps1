@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ---------- 工具链配置 ----------
-$ToolchainDir = "C:/msys64/ucrt64/bin"      # arm-none-eabi-gcc 所在目录
+$ToolchainDir = "D:/msys64/mingw64/bin"      # arm-none-eabi-gcc 所在目录
 $Make        = "mingw32-make.exe"
 $Target      = "Basic_Framework_MC02"
 $BuildDir    = "build"

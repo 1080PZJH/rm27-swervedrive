@@ -79,11 +79,19 @@
                               ((YAW_SMALL_LIMIT_LEFT_ECD + YAW_SMALL_LIMIT_RIGHT_ECD) / 2))
 #define YAW_BIG_REL2GIMBAL_DIR -1           // 相对偏角方向系数:偏角环参考为0,负反馈需取电机正方向反号;上电若大yaw朝偏角增大方向跑,改1
 #define YAW_BIG_CENTER_DEADZONE (1.5f)      // 度,大yaw归中死区:|小yaw偏角|小于此值大yaw不出归中力矩(仅速度环阻尼保持),超过才拉回死区边界;须远小于小yaw机械行程
-#define YAW_BIG_CENTER_DEADZONE_AIM (35.0f) // 度,自瞄接管时的大yaw归中死区:自瞄时小yaw由视觉世界系闭环,大yaw无需频繁跟随归中,死区可放宽以减少大yaw抖动;按实际调参修改
+#define YAW_BIG_CENTER_DEADZONE_AIM (35.0f) // 度,自瞄锁位死区:死区内大yaw用自身编码器位置闭环锁死不动,|小yaw偏角|超过此值才微调保持角把偏角拉回边界;须小于小yaw机械行程(约±44.5°)
 
 // pitch软限位(规范IMU Pitch,度,抬头为正,dbg_pitch_angle直接可读,跨上电有效)
 #define PITCH_LIMIT_UP_DEG   (30.f)   // 抬头上限
 #define PITCH_LIMIT_DOWN_DEG (-7.f) // 低头下限
+
+// 上电自动运动参数(先pitch后yaw依次在设定范围内往返,用于测试/演示)
+#define AUTO_MOTION_ENABLE 0               // 1=上电自动启动往返运动,0=正常运行(只能填整数1或0)
+#define AUTO_MOTION_PITCH_MIN_DEG (-6.8f)  // pitch下限(度,规范IMU Pitch,抬头为正)
+#define AUTO_MOTION_PITCH_MAX_DEG (8.7f)   // pitch上限(度)
+#define AUTO_MOTION_YAW_MIN_DEG   (-4.0f)  // yaw下限(度,小yaw世界系参考,上电零点为0)
+#define AUTO_MOTION_YAW_MAX_DEG   (17.5f)  // yaw上限(度)
+#define AUTO_MOTION_SPEED_RADPS   (0.012f)   // 参考角速度(rad/s)
 
 // 折叠机构参数(电机角度闭环;实测DM上电时以"单圈绝对角"初始化读数,会话内多圈累计,
 // 上电锚点随上电位姿整体平移约一圈(展开位上电:展开-2.08/折叠-4.2;折叠位上电:折叠+2.0/展开+4.07),
