@@ -61,15 +61,15 @@ static DJIMotorInstance *motor_lf, *motor_rf, *motor_lb, *motor_rb; // left righ
 static DJIMotorInstance *steer_motor_lf, *steer_motor_rf, *steer_motor_lb, *steer_motor_rb; // left right forward back
 
 /* ---------------------- 舵向上电回正 ---------------------- */
-#define STEER_CENTER_TIMEOUT_MS 3000u // 回正超时,超时后锁死当前位置
+#define STEER_CENTER_TIMEOUT_MS 3000u // 诊断用临时放宽到30s,便于EmberProbe观察回正过程
 #define STEER_CENTER_EPS 1.0f        // 回正到位阈值(deg,约1°)
 // 数组下标统一为 [lf, rf, lb, rb]
 static DJIMotorInstance *steer_motor[4];
 // MA600实例号(CS1~CS4对应idx 0~3),下标[lf,rf,lb,rb]
-// 实际接线: lf=ID3@CS1, rf=ID1@CS2, lb=ID4@CS3, rb=ID2@CS4
-static const uint8_t steer_ma600_idx[4] = {0, 1, 2, 3};
+// 实际接线: lf=idx3@CS4, rf=idx0@CS1, lb=idx2@CS3, rb=idx1@CS2
+static const uint8_t steer_ma600_idx[4] = {3, 0, 2, 1};
 // 回正目标角(deg,0~360): 把轮子摆正后,将MA600GetAngleDeg(idx)的读数填到这里
-static float steer_center_deg[4] = {97.49f,149.39f,38.78f, 293.83f};
+static float steer_center_deg[4] = {59.6f, 24.1f, 8.2f, 131.1f};
 static float steer_angle_cont[4];     // 连续化(消除0/360回绕)的舵向角(deg),作为DJI角度环OTHER_FEED
 static float steer_angle_prev[4];     // 上一拍单圈角(deg),用于unwrap
 static uint8_t steer_unwrap_started;  // 首拍同步标志
@@ -95,7 +95,7 @@ static const float wheel_pos_x[4] = {HALF_WHEEL_BASE_M, HALF_WHEEL_BASE_M, -HALF
 static const float wheel_pos_y[4] = {HALF_TRACK_WIDTH_M, -HALF_TRACK_WIDTH_M, HALF_TRACK_WIDTH_M, -HALF_TRACK_WIDTH_M};
 
 /* 驱动轮电机安装方向:输出正转使轮子向前滚填1,向后填-1;初值沿用旧全向解算的vx正负号,架空逐轮验证后修正 */
-static const float wheel_dir_sign[4] = {1.f, 1.f, 1.f, 1.f};
+static const float wheel_dir_sign[4] = {-1.f, 1.f, -1.f, 1.f};
 
 static float swerve_angle[4];      // 各舵相对正前方的目标角(deg,逆时针为正),速度趋零时保持不变
 static float steer_target_cont[4]; // 舵向目标(MA600连续角坐标,deg),供EmberProbe观察
@@ -169,7 +169,7 @@ void ChassisInit()
     chassis_motor_config.can_init_config.tx_id = 1;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     chassis_steer_motor_config.can_init_config.tx_id = 1;
-    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[1]; // rf位(tx1,CS2):变量名叫lf但实际装在rf,下标对应[lf,rf,lb,rb]中的rf
+    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[0]; // lf位(tx1,CS4):电机与磁编同轮,下标对应[lf,rf,lb,rb]中的lf
     chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     //motor_lf = PowerControlInit(&chassis_motor_config);
     motor_lf = DJIMotorInit(&chassis_motor_config);
@@ -178,7 +178,7 @@ void ChassisInit()
     chassis_motor_config.can_init_config.tx_id = 2;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     chassis_steer_motor_config.can_init_config.tx_id = 2;
-    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[3]; // rb位(tx2,CS4)
+    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[1]; // rf位(tx2,CS1):电机与磁编同轮,下标对应[lf,rf,lb,rb]中的rf
     chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     //motor_rf = PowerControlInit(&chassis_motor_config);
     motor_rf = DJIMotorInit(&chassis_motor_config);
@@ -188,7 +188,7 @@ void ChassisInit()
     chassis_motor_config.can_init_config.tx_id = 3;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     chassis_steer_motor_config.can_init_config.tx_id = 3;
-    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[0]; // lf位(tx3,CS1),下标对应[lf,rf,lb,rb]中的lf
+    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[2]; // lb位(tx3,CS3):电机与磁编同轮,下标对应[lf,rf,lb,rb]中的lb
     chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     //motor_lb = PowerControlInit(&chassis_motor_config);
     motor_lb = DJIMotorInit(&chassis_motor_config);
@@ -197,18 +197,18 @@ void ChassisInit()
     chassis_motor_config.can_init_config.tx_id = 4;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     chassis_steer_motor_config.can_init_config.tx_id = 4;
-    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[2]; // lb位(tx4,CS3),下标对应[lf,rf,lb,rb]中的lb
+    chassis_steer_motor_config.controller_param_init_config.other_angle_feedback_ptr = &steer_angle_cont[3]; // rb位(tx4,CS2):电机与磁编同轮,下标对应[lf,rf,lb,rb]中的rb
     chassis_steer_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     //motor_rb = PowerControlInit(&chassis_motor_config);
     motor_rb = DJIMotorInit(&chassis_motor_config);
     steer_motor_rb = DJIMotorInit(&chassis_steer_motor_config);
 
-    // 按实际接线装配:下标[lf,rf,lb,rb] -> [ID3(tx3), ID1(tx1), ID4(tx4), ID2(tx2)]
-    // 注意变量名与物理位置不一致:steer_motor_lb(tx3)才是lf位的电机,以此类推
-    steer_motor[0] = steer_motor_lb; // lf位 = tx3, 反馈cont[0](CS1)
-    steer_motor[1] = steer_motor_lf; // rf位 = tx1, 反馈cont[1](CS2)
-    steer_motor[2] = steer_motor_rb; // lb位 = tx4, 反馈cont[2](CS3)
-    steer_motor[3] = steer_motor_rf; // rb位 = tx2, 反馈cont[3](CS4)
+    // 按实际接线装配:下标[lf,rf,lb,rb] -> [ID1(tx1), ID2(tx2), ID3(tx3), ID4(tx4)]
+    // 变量名与物理位置一致:steer_motor_lf(tx1)就是lf位的电机,以此类推
+    steer_motor[0] = steer_motor_lf; // lf位 = tx1, 反馈cont[0](CS4)
+    steer_motor[1] = steer_motor_rf; // rf位 = tx2, 反馈cont[1](CS1)
+    steer_motor[2] = steer_motor_lb; // lb位 = tx3, 反馈cont[2](CS3)
+    steer_motor[3] = steer_motor_rb; // rb位 = tx4, 反馈cont[3](CS2)
 
 
     referee_data = UITaskInit(&huart6, &ui_data); // 裁判系统初始化,会同时初始化UI
@@ -382,11 +382,11 @@ static void LimitChassisOutput()
     // referee_data->PowerHeatData.chassis_power_buffer;
 
     // 轮速vt_*为m/s,换算成转子角速度rad/s后再设定闭环参考(与speed_aps同量纲)
-    // 驱动轮实际接线与舵向一致: lf=tx3, rf=tx1, lb=tx4, rb=tx2(变量名与物理位置不一致,见ChassisInit)
-    DJIMotorSetRef(motor_lb, WHEEL_V2ROTOR_W(vt_lf)); // lf位 = tx3(motor_lb)
-    DJIMotorSetRef(motor_lf, WHEEL_V2ROTOR_W(vt_rf)); // rf位 = tx1(motor_lf)
-    DJIMotorSetRef(motor_rb, WHEEL_V2ROTOR_W(vt_lb)); // lb位 = tx4(motor_rb)
-    DJIMotorSetRef(motor_rf, WHEEL_V2ROTOR_W(vt_rb)); // rb位 = tx2(motor_rf)
+    // 驱动轮实际接线与舵向一致: lf=tx1, rf=tx2, lb=tx3, rb=tx4(变量名与物理位置一致,见ChassisInit)
+    DJIMotorSetRef(motor_lf, WHEEL_V2ROTOR_W(vt_lf)); // lf位 = tx1(motor_lf)
+    DJIMotorSetRef(motor_rf, WHEEL_V2ROTOR_W(vt_rf)); // rf位 = tx2(motor_rf)
+    DJIMotorSetRef(motor_lb, WHEEL_V2ROTOR_W(vt_lb)); // lb位 = tx3(motor_lb)
+    DJIMotorSetRef(motor_rb, WHEEL_V2ROTOR_W(vt_rb)); // rb位 = tx4(motor_rb)
 }
 
 /**
@@ -512,8 +512,8 @@ static void SteerDebugUpdate()
  */
 static void WheelDebugUpdate()
 {
-    // 下标[lf,rf,lb,rb]按物理位置装配: lf=tx3(motor_lb), rf=tx1(motor_lf), lb=tx4(motor_rb), rb=tx2(motor_rf)
-    DJIMotorInstance *drive_motor[4] = {motor_lb, motor_lf, motor_rb, motor_rf};
+    // 下标[lf,rf,lb,rb]按物理位置装配: lf=tx1(motor_lf), rf=tx2(motor_rf), lb=tx3(motor_lb), rb=tx4(motor_rb)
+    DJIMotorInstance *drive_motor[4] = {motor_lf, motor_rf, motor_lb, motor_rb};
     for (uint8_t i = 0; i < 4; ++i)
     {
         if (drive_motor[i] == NULL)

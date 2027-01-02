@@ -46,7 +46,7 @@
 
 /* 步骤0:底盘控制量全链路统一单位 vx/vy为m/s,wz为rad/s,轮电机参考为转子rad/s(与speed_aps同量纲) */
 #define MAX_CHASSIS_V_MPS 3.5f    // 摇杆满杆/键盘单键对应的最大平移速度
-#define MAX_CHASSIS_WZ_RADPS 6.0f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
+#define MAX_CHASSIS_WZ_RADPS 11.3f // 底盘旋转角速度上限,小陀螺转速与跟随输出共用此限幅
 /* 跟随云台PID:反馈=偏角offset_angle(rad),参考=0,输出=底盘旋转角速度wz(rad/s)
  * 比例提供快速收敛,积分克服舵轮低速死区(轮合成速度<0.05m/s停转,对应|wz|≈0.166rad/s)消除残余偏角,
  * 微分(微分先行)对偏角变化率即底盘角速度形成阻尼,抑制接近到位时的超调 */
